@@ -50,6 +50,8 @@ _ISOLATED_PROFILE_TRUTHY_VALUES = frozenset({'1', 'true', 'yes', 'on'})
 _active_profile = 'default'
 _profile_lock = threading.Lock()
 _loaded_profile_env_keys: set[str] = set()
+_external_secret_homes_initialized: set[str] = set()
+_external_secret_init_lock = threading.RLock()
 
 # Thread-local profile context: set per-request by server.py, cleared after.
 # Enables per-client profile isolation (issue #798) — each HTTP request thread
@@ -864,6 +866,73 @@ def _stringify_env_value(value) -> str:
     return str(value)
 
 
+def _external_secret_values_for_home(home: Path, *, initialize: bool) -> dict[str, str]:
+    """Return a home's external-secret snapshot, initializing it if requested.
+
+    Cold per-client profiles have not passed through process-wide startup. Resolve
+    them under the same env lock used by streaming, then restore the process env
+    byte-for-byte so bootstrap tokens and profile secrets cannot leak.
+    """
+    home = Path(home).expanduser().resolve()
+    try:
+        from hermes_cli.env_loader import (
+            get_secret_source_values,
+            load_hermes_dotenv,
+        )
+    except Exception:
+        return {}
+
+    values = get_secret_source_values(home)
+    if values or not initialize:
+        return values
+
+    home_key = str(home)
+    with _external_secret_init_lock:
+        values = get_secret_source_values(home)
+        if values or home_key in _external_secret_homes_initialized:
+            return values
+
+        try:
+            from api.streaming import _ENV_LOCK
+            from agent.secret_scope import load_env_file
+        except Exception:
+            return {}
+
+        with _ENV_LOCK:
+            original_env = dict(os.environ)
+            try:
+                # Remove every value owned by the currently active profile before
+                # resolving a cold cookie-scoped profile. The target may have no
+                # .op.env of its own; inheriting the active profile's bootstrap
+                # token would authenticate the fetch as the wrong profile.
+                for key in _loaded_profile_env_keys:
+                    os.environ.pop(key, None)
+                for key in load_env_file(home / '.op.env'):
+                    os.environ.pop(key, None)
+                load_hermes_dotenv(hermes_home=home)
+                values = get_secret_source_values(home)
+            finally:
+                os.environ.clear()
+                os.environ.update(original_env)
+
+        _external_secret_homes_initialized.add(home_key)
+        return values
+
+
+def _managed_runtime_env() -> dict[str, str]:
+    """Read machine-managed env values without mutating process state."""
+    try:
+        from agent.secret_scope import load_env_file
+        from hermes_cli import managed_scope
+
+        managed_dir = managed_scope.get_managed_dir()
+        if managed_dir is None:
+            return {}
+        return load_env_file(Path(managed_dir) / '.env')
+    except Exception:
+        return {}
+
+
 def get_profile_runtime_env(home: Path) -> dict[str, str]:
     """Return env vars needed to run an agent turn for a profile home.
 
@@ -894,24 +963,37 @@ def get_profile_runtime_env(home: Path) -> dict[str, str]:
                 env[env_key] = _stringify_env_value(terminal_cfg[key])
 
     env_path = home / '.env'
-    if env_path.exists():
-        try:
-            for line in env_path.read_text(encoding='utf-8').splitlines():
-                line = line.strip()
-                if line and not line.startswith('#') and '=' in line:
-                    k, v = line.split('=', 1)
-                    k = k.strip()
-                    v = v.strip().strip('"').strip("'")
-                    if k and v:
-                        # #4589: never let a profile's own .env override an
-                        # operator/deployment posture (e.g. disable isolation via
-                        # HERMES_WEBUI_ISOLATED_PROFILE=0) on the runtime-env path
-                        # the same way _reload_dotenv() protects the live env.
-                        if k in _PROTECTED_ENV_KEYS:
-                            continue
-                        env[k] = v
-        except Exception:
-            logger.debug("Failed to read runtime env from %s", env_path)
+    try:
+        from agent.secret_scope import load_env_file
+
+        profile_env = load_env_file(env_path)
+    except Exception:
+        profile_env = {}
+        if env_path.exists():
+            try:
+                for line in env_path.read_text(encoding='utf-8').splitlines():
+                    line = line.strip()
+                    if line.startswith('export '):
+                        line = line[len('export '):].lstrip()
+                    if line and not line.startswith('#') and '=' in line:
+                        key, value = line.split('=', 1)
+                        profile_env[key.strip()] = value.strip().strip('"').strip("'")
+            except Exception:
+                logger.debug("Failed to read runtime env from %s", env_path)
+
+    for key, value in profile_env.items():
+        if key and value and key not in _PROTECTED_ENV_KEYS:
+            env[key] = value
+
+    for key, value in _external_secret_values_for_home(home, initialize=True).items():
+        if key and value and key not in _PROTECTED_ENV_KEYS:
+            env[key] = value
+
+    # Managed scope is the machine/operator authority and must win over both
+    # profile .env and external secret sources.
+    for key, value in _managed_runtime_env().items():
+        if key and value:
+            env[key] = value
 
     return env
 
@@ -1542,47 +1624,93 @@ def _set_hermes_home(home: Path):
 
 
 def _reload_dotenv(home: Path):
-    """Load .env from the profile dir into os.environ with profile isolation.
+    """Load profile env and external secrets with profile isolation.
 
-    Clears env vars that were loaded from the previously active profile before
-    applying the current profile's .env. This prevents API keys and other
-    profile-scoped secrets from leaking across profile switches.
+    Clears env vars loaded for the previous profile before applying the current
+    profile's ``.env`` and Hermes Agent secret-source mappings (1Password,
+    Bitwarden, etc.). Operator/deployment-level keys remain protected from
+    profile-owned configuration.
     """
     global _loaded_profile_env_keys
 
-    # Remove keys loaded from the previous profile first.
     for key in list(_loaded_profile_env_keys):
         os.environ.pop(key, None)
     _loaded_profile_env_keys = set()
 
+    home = Path(home).expanduser()
     env_path = home / '.env'
-    if not env_path.exists():
-        return
+    protected_before = {
+        key: (key in os.environ, os.environ.get(key)) for key in _PROTECTED_ENV_KEYS
+    }
+
     try:
-        loaded_keys: set[str] = set()
-        for line in env_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith('#') and '=' in line:
-                k, v = line.split('=', 1)
-                k = k.strip()
-                v = v.strip().strip('"').strip("'")
-                if k and v:
-                    # Operator/deployment-level keys are never overridable by a
-                    # profile's own .env (#4589 — prevents a contained user from
-                    # disabling their isolation via HERMES_WEBUI_ISOLATED_PROFILE=0).
-                    if k in _PROTECTED_ENV_KEYS:
-                        logger.warning(
-                            "Ignoring protected key %s in profile .env %s; "
-                            "operator/deployment env takes precedence",
-                            k, env_path,
-                        )
-                        continue
-                    os.environ[k] = v
-                    loaded_keys.add(k)
+        from agent.secret_scope import load_env_file
+        from hermes_cli.env_loader import (
+            _apply_managed_env,
+            get_secret_source_values,
+            load_hermes_dotenv,
+        )
+
+        before_load = dict(os.environ)
+        load_hermes_dotenv(hermes_home=home)
+        secret_values = get_secret_source_values(home)
+
+        # A cached source load does not reapply values after switching away and
+        # back. Replay its immutable snapshot, then reapply managed scope so the
+        # machine/operator authority remains last in the precedence chain.
+        for key, value in secret_values.items():
+            if key not in _PROTECTED_ENV_KEYS and value:
+                os.environ[key] = value
+        _apply_managed_env()
+
+        dotenv_values = load_env_file(env_path)
+        loaded_keys = {
+            key for key, value in dotenv_values.items()
+            if key not in _PROTECTED_ENV_KEYS and value
+        }
+        loaded_keys.update(
+            key for key, value in secret_values.items()
+            if key not in _PROTECTED_ENV_KEYS and value
+        )
+
+        # Track profile-local bootstrap vars only when this load introduced or
+        # changed them. They must be removed before another profile loads its
+        # own .op.env, while deployment-provided bootstrap env remains global.
+        for key in load_env_file(home / '.op.env'):
+            if before_load.get(key) != os.environ.get(key):
+                loaded_keys.add(key)
+
         _loaded_profile_env_keys = loaded_keys
+        _external_secret_homes_initialized.add(str(home.resolve()))
     except Exception:
-        _loaded_profile_env_keys = set()
-        logger.debug("Failed to reload dotenv from %s", env_path)
+        # Standalone WebUI installs may not have hermes_cli importable. Preserve
+        # the previous plain-.env behavior rather than dropping local keys.
+        loaded_keys: set[str] = set()
+        try:
+            if env_path.exists():
+                for line in env_path.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if line.startswith('export '):
+                        line = line[len('export '):].lstrip()
+                    if line and not line.startswith('#') and '=' in line:
+                        key, value = line.split('=', 1)
+                        key = key.strip()
+                        value = value.strip().strip('"').strip("'")
+                        if key and value and key not in _PROTECTED_ENV_KEYS:
+                            os.environ[key] = value
+                            loaded_keys.add(key)
+        except Exception:
+            logger.debug("Failed to reload dotenv from %s", env_path, exc_info=True)
+        _loaded_profile_env_keys = loaded_keys
+        logger.debug("External secret loading unavailable for %s", home, exc_info=True)
+    finally:
+        # ``load_hermes_dotenv`` intentionally lets dotenv override shell vars,
+        # so restore deployment posture that profile-owned env must not change.
+        for key, (was_present, value) in protected_before.items():
+            if was_present:
+                os.environ[key] = value or ''
+            else:
+                os.environ.pop(key, None)
 
 
 def init_profile_state() -> None:
