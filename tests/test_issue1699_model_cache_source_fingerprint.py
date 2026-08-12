@@ -195,3 +195,43 @@ def test_disk_models_cache_invalidates_when_static_catalog_changes(tmp_path, mon
     assert result != stale_opencode
     opencode_group = next(g for g in result["groups"] if g.get("provider_id") == "opencode-go")
     assert any(m.get("id") == "@opencode-go:new-disk-catalog-model" for m in opencode_group["models"])
+
+
+def test_catalog_fingerprint_tracks_hermes_cli_provider_models(monkeypatch):
+    """Agent-owned picker changes must invalidate WebUI/Hermex disk caches.
+
+    WebUI builds ordinary provider groups from ``hermes_cli.models`` before it
+    falls back to its own static table.  A Hermes Agent update can therefore
+    replace a model (for example Grok 4.5 with Grok 4.6) without changing any
+    WebUI source file.  The persisted 24-hour cache must still become stale.
+    """
+    import hermes_cli.models as cli_models
+
+    before = config._models_cache_catalog_fingerprint()
+    updated = dict(cli_models._PROVIDER_MODELS)
+    updated["xai-oauth"] = ["grok-4.6"]
+    monkeypatch.setattr(cli_models, "_PROVIDER_MODELS", updated)
+
+    after = config._models_cache_catalog_fingerprint()
+
+    assert before["hermes_cli_provider_catalog_sha256"] != after["hermes_cli_provider_catalog_sha256"]
+
+
+def test_catalog_fingerprint_tracks_models_dev_cache(tmp_path, monkeypatch):
+    """models.dev refreshes must invalidate xAI/DeepSeek picker snapshots."""
+    import api.profiles as profiles
+
+    hermes_home = tmp_path / "hermes-home"
+    hermes_home.mkdir()
+    models_dev_cache = hermes_home / "models_dev_cache.json"
+    models_dev_cache.write_text('{"xai":{"models":{"grok-4.5":{}}}}', encoding="utf-8")
+    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: hermes_home)
+
+    before = config._models_cache_catalog_fingerprint()
+    models_dev_cache.write_text(
+        '{"xai":{"models":{"grok-4.6":{}}},"deepseek":{"models":{"deepseek-v4-pro":{}}}}',
+        encoding="utf-8",
+    )
+    after = config._models_cache_catalog_fingerprint()
+
+    assert before["models_dev_cache"] != after["models_dev_cache"]

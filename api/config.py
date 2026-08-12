@@ -6128,9 +6128,35 @@ def _models_cache_catalog_fingerprint() -> dict:
     except Exception:
         provider_catalog_sha = "unavailable"
 
+    try:
+        from hermes_cli import models as _hermes_cli_models
+
+        cli_catalog_payload = {
+            "provider_models": getattr(_hermes_cli_models, "_PROVIDER_MODELS", {}),
+            "provider_aliases": getattr(_hermes_cli_models, "_PROVIDER_ALIASES", {}),
+        }
+        cli_catalog_encoded = json.dumps(
+            cli_catalog_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            default=str,
+        ).encode("utf-8")
+        hermes_cli_provider_catalog_sha = hashlib.sha256(cli_catalog_encoded).hexdigest()
+    except Exception:
+        hermes_cli_provider_catalog_sha = "unavailable"
+
     codex_home = Path(os.getenv("CODEX_HOME", "").strip() or (HOME / ".codex")).expanduser()
+    try:
+        from api.profiles import get_active_hermes_home
+
+        hermes_home = Path(get_active_hermes_home()).expanduser()
+    except Exception:
+        hermes_home = HOME / ".hermes"
     return {
         "provider_catalog_sha256": provider_catalog_sha,
+        "hermes_cli_provider_catalog_sha256": hermes_cli_provider_catalog_sha,
+        "models_dev_cache": _models_cache_file_fingerprint(hermes_home / "models_dev_cache.json"),
         "codex_models_cache": _models_cache_file_fingerprint(codex_home / "models_cache.json"),
     }
 
