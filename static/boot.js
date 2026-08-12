@@ -3592,6 +3592,7 @@ window._mirrorSpeechSettingsFromServer=_mirrorSpeechSettingsFromServer;
     return true;
   };
   const _hydrateModelDropdown=({redirectIfUnauth=null}={})=>populateModelDropdown({
+    freshness:'session_visit',
     preferProfileDefaultOnFreshBoot:true,
     ...(redirectIfUnauth?{redirectIfUnauth}:{}),
   }).then(()=>{
