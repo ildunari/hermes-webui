@@ -36,9 +36,11 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 from api.agent_runtime import (
     AgentRuntimeChangedError,
+    agent_runtime_status,
     ensure_agent_runtime_current,
     require_ai_agent_class,
 )
+from api.agent_runtime_restart import BOOT_ID, note_stale_runtime
 from api.agent_sessions import (
     MESSAGING_SOURCES,
     _looks_like_default_cli_title,
@@ -11776,6 +11778,8 @@ def _handle_health(handler, parsed):
         "server_started_at": SERVER_START_TIME,
         "uptime_seconds": round(time.time() - SERVER_START_TIME, 1),
         "accept_loop": _accept_loop_health(handler),
+        "boot_id": BOOT_ID,
+        "agent_runtime": agent_runtime_status(),
     }
     if "oldest_run_age_seconds" in run_check:
         payload["oldest_run_age_seconds"] = run_check["oldest_run_age_seconds"]
@@ -21359,12 +21363,22 @@ def _agent_runtime_barrier_response(
     try:
         ensure_agent_runtime_current()
     except AgentRuntimeChangedError as exc:
-        return {
-            "error": str(exc),
-            "type": "agent_runtime_stale",
-            "retryable": True,
-        }
+        return _agent_runtime_stale_payload(exc, allow_queue=True)
     return None
+
+
+def _agent_runtime_stale_payload(
+    exc: AgentRuntimeChangedError,
+    *,
+    allow_queue: bool = False,
+) -> dict:
+    """Build the backward-compatible observational 409 payload."""
+    return {
+        "error": str(exc),
+        "type": "agent_runtime_stale",
+        "retryable": True,
+        **note_stale_runtime(exc, allow_queue=allow_queue),
+    }
 
 
 _PROCESS_WAKEUP_WORKER_START_TIMEOUT_SECONDS = 5.0
@@ -23805,11 +23819,7 @@ def _handle_git_commit_message(handler, body):
     except GitWorkspaceError as e:
         return _git_bad(handler, e)
     except AgentRuntimeChangedError as e:
-        return j(handler, {
-            "error": str(e),
-            "type": "agent_runtime_stale",
-            "retryable": True,
-        }, status=409)
+        return j(handler, _agent_runtime_stale_payload(e), status=409)
     except Exception as e:
         logger.exception("git commit message generation failed")
         return bad(handler, _sanitize_error(e), 500)
@@ -23842,11 +23852,7 @@ def _handle_git_commit_message_selected(handler, body):
     except GitWorkspaceError as e:
         return _git_bad(handler, e)
     except AgentRuntimeChangedError as e:
-        return j(handler, {
-            "error": str(e),
-            "type": "agent_runtime_stale",
-            "retryable": True,
-        }, status=409)
+        return j(handler, _agent_runtime_stale_payload(e), status=409)
     except Exception as e:
         logger.exception("selected git commit message generation failed")
         return bad(handler, _sanitize_error(e), 500)
@@ -25181,18 +25187,9 @@ def _handle_session_compress_start(handler, body):
                 return j(handler, existing_payload)
 
     # Reject a stale local Agent runtime before creating the asynchronous job.
-    try:
-        ensure_agent_runtime_current()
-    except AgentRuntimeChangedError as exc:
-        return j(
-            handler,
-            {
-                "error": str(exc),
-                "type": "agent_runtime_stale",
-                "retryable": True,
-            },
-            status=409,
-        )
+    stale_response = _agent_runtime_barrier_response(runner_local_owned=False)
+    if stale_response is not None:
+        return j(handler, stale_response, status=409)
 
     # Another start request may have admitted a job while the runtime check ran.
     # Re-check under the lock so only one worker is created.
@@ -25665,11 +25662,7 @@ def _handle_session_compress(handler, body):
             },
         )
     except AgentRuntimeChangedError as e:
-        return j(handler, {
-            "error": str(e),
-            "type": "agent_runtime_stale",
-            "retryable": True,
-        }, status=409)
+        return j(handler, _agent_runtime_stale_payload(e), status=409)
     except Exception as e:
         logger.warning("Manual session compression failed: %s", e)
         return bad(handler, f"Compression failed: {_sanitize_error(e)}")
@@ -26330,11 +26323,7 @@ def _handle_handoff_summary(handler, body):
             "fallback": fallback,
         })
     except AgentRuntimeChangedError as e:
-        return j(handler, {
-            "error": str(e),
-            "type": "agent_runtime_stale",
-            "retryable": True,
-        }, status=409)
+        return j(handler, _agent_runtime_stale_payload(e), status=409)
     except Exception as e:
         logger.warning("Handoff summary generation failed: %s", e)
         summary_text = _fallback_handoff_summary(msgs)

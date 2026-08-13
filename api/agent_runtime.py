@@ -95,7 +95,7 @@ def _agent_runtime_changed(
     agent_dir: Path,
     loaded_revision: str,
     current_revision: str,
-) -> bool:
+) -> bool | None:
     """Return whether runtime-relevant tracked source changed between commits.
 
     The guard still fails closed for Git errors and for every change outside
@@ -125,8 +125,12 @@ def _agent_runtime_changed(
             timeout=2,
         )
     except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        return False
+    if result.returncode == 1:
         return True
-    return result.returncode != 0
+    return None
 
 
 _AGENT_SOURCE_DIR: Path | None = None
@@ -138,6 +142,19 @@ _RUNTIME_LOCK = threading.Lock()
 
 class AgentRuntimeChangedError(RuntimeError):
     """Raised when the loaded Agent runtime no longer matches its source tree."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        loaded_revision: str | None = None,
+        current_revision: str | None = None,
+        positively_identified: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.loaded_revision = loaded_revision
+        self.current_revision = current_revision
+        self.positively_identified = positively_identified
 
 
 def _loaded_agent_source_identity() -> tuple[Path, Path] | None:
@@ -169,22 +186,88 @@ def _capture_loaded_agent_revision() -> None:
     _AGENT_SOURCE_DIR = source_dir
     _AGENT_MODULE_PATH = module_path
     _AGENT_REVISION = current_revision
+    if current_revision is not None:
+        try:
+            from api.agent_runtime_restart import reconcile_healthy_runtime
+
+            reconcile_healthy_runtime()
+        except Exception:
+            # Runtime loading must not fail because optional recovery bookkeeping
+            # is temporarily unavailable.
+            pass
 
 
 def ensure_agent_runtime_current() -> None:
     """Reject a known Git checkout change instead of mixing Python modules."""
     if _AGENT_REVISION is None:
         return
+    if _AGENT_SOURCE_DIR is None:
+        raise AgentRuntimeChangedError(
+            _RESTART_MESSAGE,
+            loaded_revision=_AGENT_REVISION,
+            positively_identified=False,
+        )
     current_revision = _read_agent_revision(
         _AGENT_SOURCE_DIR,
         module_path=_AGENT_MODULE_PATH,
     )
-    if current_revision is None or _agent_runtime_changed(
-        _AGENT_SOURCE_DIR,
-        _AGENT_REVISION,
-        current_revision,
-    ):
-        raise AgentRuntimeChangedError(_RESTART_MESSAGE)
+    changed = None
+    if current_revision is not None:
+        changed = _agent_runtime_changed(
+            _AGENT_SOURCE_DIR,
+            _AGENT_REVISION,
+            current_revision,
+        )
+    if current_revision is None or changed is not False:
+        raise AgentRuntimeChangedError(
+            _RESTART_MESSAGE,
+            loaded_revision=_AGENT_REVISION,
+            current_revision=current_revision,
+            positively_identified=bool(current_revision and changed is True),
+        )
+
+
+def agent_runtime_status() -> dict:
+    """Return safe process/runtime identity for health and restart preconditions."""
+    current_revision = None
+    stale = False
+    positively_identified = False
+    if _AGENT_REVISION is not None:
+        if _AGENT_SOURCE_DIR is None:
+            return {
+                "loaded_revision": _AGENT_REVISION,
+                "head_revision": None,
+                "stale": True,
+                "positively_identified": False,
+            }
+        current_revision = _read_agent_revision(
+            _AGENT_SOURCE_DIR,
+            module_path=_AGENT_MODULE_PATH,
+        )
+        if current_revision is None:
+            stale = True
+        else:
+            changed = _agent_runtime_changed(
+                _AGENT_SOURCE_DIR,
+                _AGENT_REVISION,
+                current_revision,
+            )
+            stale = changed is not False
+            positively_identified = changed is True
+    status = {
+        "loaded_revision": _AGENT_REVISION,
+        "head_revision": current_revision,
+        "stale": stale,
+        "positively_identified": positively_identified,
+    }
+    if not stale and _AGENT_REVISION is not None:
+        try:
+            from api.agent_runtime_restart import reconcile_healthy_runtime
+
+            reconcile_healthy_runtime()
+        except Exception:
+            pass
+    return status
 
 
 def require_ai_agent_class():

@@ -183,7 +183,31 @@ turn in the exhausted session instead of being blocked with recovery guidance.
 
 **Why.** WebUI currently imports `run_agent.AIAgent` into its long-lived Python process. Python keeps imported modules in memory. Continuing after a known Agent Git revision changes could combine cached modules from the old revision with source read from the new revision, producing misleading `ImportError`s or inconsistent runtime state. For local Agent-backed chat, WebUI therefore returns a retryable `409 agent_runtime_stale` before claiming or mutating session state instead of attempting a partial in-process reload. Gateway-backed chat runs in the gateway process and is not blocked by this WebUI-local check. Non-Git Agent installs preserve their existing behavior because there is no revision identity to compare.
 
-**Diagnostic.** Compare the running WebUI process start time with the Agent checkout revision and recent update history. If the Agent was updated after WebUI started, restart WebUI before investigating individual missing-symbol errors.
+On the macOS launchd deployment whose service label is exactly `ai.hermes.webui`, a positively identified runtime-relevant revision mismatch also queues one detached restart through Hermes Agent's sanctioned `hermes_cli.restart_surfaces` helper. The failed request is never replayed and no session state is created or changed; retry remains a client action after the process comes back. Manual/dev, Docker, systemd, alternate-port, and otherwise unsupervised WebUI processes do not auto-restart. Unknown Git state also fails closed without restarting.
+
+Automatic recovery is deliberately bounded and conservative:
+
+- one machine/scope-level claim is created atomically in the WebUI state directory;
+- existing live helpers and concurrent stale requests share that claim;
+- corrupt or dead-PID claims become durable orphan outcomes and can be retried after backoff;
+- git checkout operations, merge/rebase state, and WebUI's update apply lock defer queuing;
+- every attempt, including failed/orphaned attempts, contributes to a durable global cap (two per hour and three per six hours), independent of revision SHAs;
+- the detached worker waits at most four hours for active WebUI runs, then fails closed;
+- immediately before launchd kickstart, the worker re-reads `/health`; if `agent_runtime.stale` cleared, it records `aborted_condition_cleared` and does not restart anything.
+
+The existing 409 includes observational `loaded_revision`, `current_revision`, `positively_identified`, `restart_queued`, `restart_state`, `reason`, and (when queued) `queued_at` fields. `/health` exposes a per-process `boot_id` plus `agent_runtime.loaded_revision`, `head_revision`, `stale`, and `positively_identified`. These short revision identities are unauthenticated because `/health` must remain usable by local supervisors; this deployment already exposes that route only on its configured local/Tailscale surface. There is no HTTP endpoint that initiates or cancels recovery.
+
+Durable diagnostics live under the configured WebUI state directory (default `~/.hermes/webui`):
+
+- `agent_runtime_restart.json` — the current atomic claim;
+- `agent_runtime_restart_attempts.json` — capped attempt/outcome history and suppression state;
+- `agent_runtime_restart.log` — fresh subprocess enqueue/worker output;
+- `agent_runtime_restart_completion-<claim-id>.json` — terminal helper marker until reconciliation;
+- `~/.hermes/logs/restart-surfaces.log` — the sanctioned Agent restart helper log.
+
+A `reason` of `unsupervised_process`, `revision_unknown`, or `update_in_progress` means no automatic restart was queued. `restart_rate_suppressed` is sticky across process generations. After diagnosing and fixing the cause, manually restart WebUI and explicitly clear the cap by removing `agent_runtime_restart_attempts.json` from the WebUI state directory while WebUI is stopped. This is an operator filesystem action; there is intentionally no client-triggered reset/restart endpoint.
+
+**Diagnostic.** Compare the running WebUI process start time with the Agent checkout revision and recent update history. If the Agent was updated after WebUI started, inspect the 409 recovery fields and the durable files above before investigating individual missing-symbol errors.
 
 **Fix.** Restart using the same launch method that started WebUI:
 

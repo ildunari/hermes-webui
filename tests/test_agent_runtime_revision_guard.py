@@ -272,8 +272,33 @@ def test_known_revision_becoming_unreadable_fails_closed(monkeypatch):
         lambda _path, **_kwargs: None,
     )
 
-    with pytest.raises(agent_runtime.AgentRuntimeChangedError):
+    with pytest.raises(agent_runtime.AgentRuntimeChangedError) as exc_info:
         agent_runtime.ensure_agent_runtime_current()
+
+    assert exc_info.value.loaded_revision == "known-revision"
+    assert exc_info.value.current_revision is None
+    assert exc_info.value.positively_identified is False
+
+
+def test_positive_revision_mismatch_carries_restart_metadata(monkeypatch, tmp_path):
+    from api import agent_runtime
+
+    monkeypatch.setattr(agent_runtime, "_AGENT_SOURCE_DIR", tmp_path)
+    monkeypatch.setattr(agent_runtime, "_AGENT_MODULE_PATH", tmp_path / "run_agent.py")
+    monkeypatch.setattr(agent_runtime, "_AGENT_REVISION", "a" * 40)
+    monkeypatch.setattr(
+        agent_runtime,
+        "_read_agent_revision",
+        lambda _path, **_kwargs: "b" * 40,
+    )
+    monkeypatch.setattr(agent_runtime, "_agent_runtime_changed", lambda *_args: True)
+
+    with pytest.raises(agent_runtime.AgentRuntimeChangedError) as exc_info:
+        agent_runtime.ensure_agent_runtime_current()
+
+    assert exc_info.value.loaded_revision == "a" * 40
+    assert exc_info.value.current_revision == "b" * 40
+    assert exc_info.value.positively_identified is True
 
 
 def test_import_recapture_cannot_downgrade_known_revision(monkeypatch, tmp_path: Path):
@@ -381,6 +406,12 @@ def test_runner_flag_does_not_bypass_webui_owned_hidden_turns(monkeypatch):
         "error": "restart required",
         "type": "agent_runtime_stale",
         "retryable": True,
+        "loaded_revision": None,
+        "current_revision": None,
+        "positively_identified": False,
+        "restart_queued": False,
+        "restart_state": "stale",
+        "reason": "revision_unknown",
     }
 
 
@@ -414,6 +445,12 @@ def test_chat_start_rejects_stale_runtime_before_session_materialization(monkeyp
             "error": "restart required",
             "type": "agent_runtime_stale",
             "retryable": True,
+            "loaded_revision": None,
+            "current_revision": None,
+            "positively_identified": False,
+            "restart_queued": False,
+            "restart_state": "stale",
+            "reason": "revision_unknown",
         },
     }
 
@@ -612,6 +649,12 @@ def test_git_commit_message_stale_runtime_returns_typed_409(
             "error": "restart required",
             "type": "agent_runtime_stale",
             "retryable": True,
+            "loaded_revision": None,
+            "current_revision": None,
+            "positively_identified": False,
+            "restart_queued": False,
+            "restart_state": "stale",
+            "reason": "not_pre_admission_barrier",
         },
     }
 
