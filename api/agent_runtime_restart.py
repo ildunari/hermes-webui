@@ -7,6 +7,7 @@ state, and callers must invoke it before turn admission.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import argparse
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import threading
 import time
 from typing import Any
 import uuid
+from urllib import request
 
 from api.config import STATE_DIR
 
@@ -29,6 +31,8 @@ _AUTO_WAIT_SECONDS = 4 * 60 * 60
 _AUTO_WAIT_INTERVAL_SECONDS = 2.0
 _RETRY_BACKOFF_SECONDS = 60.0
 _RATE_WINDOWS = ((60 * 60, 2), (6 * 60 * 60, 3))
+_SERVICE_LABEL = "ai.hermes.webui"
+_HEALTH_TIMEOUT_SECONDS = 2.0
 
 
 def _now() -> float:
@@ -238,7 +242,7 @@ def _update_quiescent() -> bool:
 def _helper_already_running() -> bool:
     try:
         result = subprocess.run(
-            ["pgrep", "-f", "hermes_cli.restart_surfaces.*--scope webui.*--detached-worker"],
+            ["pgrep", "-f", "api.agent_runtime_restart.*--detached-worker"],
             check=False,
             capture_output=True,
             text=True,
@@ -252,14 +256,12 @@ def _helper_already_running() -> bool:
 def _spawn(agent_dir: Path, completion_marker: Path) -> subprocess.Popen:
     interpreter = Path(os.getenv("HERMES_WEBUI_PYTHON") or sys.executable).expanduser().resolve()
     cmd = [
-        str(interpreter), "-m", "hermes_cli.restart_surfaces",
-        "--scope", "webui",
-        "--delay", "0",
+        str(interpreter), "-m", "api.agent_runtime_restart",
         "--detached-worker",
         "--completion-marker", str(completion_marker),
         "--safe-wait-timeout", str(_AUTO_WAIT_SECONDS),
         "--safe-wait-interval", str(_AUTO_WAIT_INTERVAL_SECONDS),
-        "--abort-if-not", "agent_runtime_stale",
+        "--expected-boot-id", BOOT_ID,
     ]
     log_path = STATE_DIR / "agent_runtime_restart.log"
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -267,7 +269,7 @@ def _spawn(agent_dir: Path, completion_marker: Path) -> subprocess.Popen:
     try:
         return subprocess.Popen(
             cmd,
-            cwd=str(agent_dir),
+            cwd=str(Path(__file__).resolve().parents[1]),
             stdin=subprocess.DEVNULL,
             stdout=log_fd,
             stderr=log_fd,
@@ -276,6 +278,102 @@ def _spawn(agent_dir: Path, completion_marker: Path) -> subprocess.Popen:
         )
     finally:
         os.close(log_fd)
+
+
+def _health_url() -> str:
+    port = int(os.getenv("HERMES_WEBUI_PORT", "8787"))
+    return f"http://127.0.0.1:{port}/health"
+
+
+def _read_health() -> dict[str, Any] | None:
+    try:
+        with request.urlopen(_health_url(), timeout=_HEALTH_TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _write_worker_completion(
+    path: Path,
+    *,
+    status: str,
+    exit_code: int,
+    message: str,
+) -> None:
+    _atomic_write(path, {
+        "status": status,
+        "scope": "webui",
+        "exit_code": exit_code,
+        "message": message,
+        "completed_at": _iso(),
+    })
+
+
+def _run_detached_worker(
+    *,
+    completion_marker: Path,
+    expected_boot_id: str,
+    safe_wait_timeout: float,
+    safe_wait_interval: float,
+) -> int:
+    """Wait for a safe boundary, revalidate staleness, then restart launchd."""
+    deadline = time.monotonic() + max(0.0, safe_wait_timeout)
+    while True:
+        health = _read_health()
+        if health is not None:
+            runtime = health.get("agent_runtime")
+            stale = runtime.get("stale") if isinstance(runtime, dict) else None
+            boot_id = health.get("boot_id")
+            if boot_id != expected_boot_id or stale is False:
+                _write_worker_completion(
+                    completion_marker,
+                    status="aborted_condition_cleared",
+                    exit_code=0,
+                    message="WebUI restart was no longer needed before the destructive boundary.",
+                )
+                return 0
+            active_runs = health.get("active_runs")
+            if stale is True and isinstance(active_runs, int) and active_runs == 0:
+                break
+        if time.monotonic() >= deadline:
+            _write_worker_completion(
+                completion_marker,
+                status="complete",
+                exit_code=1,
+                message="WebUI restart timed out before a safe, positively stale boundary.",
+            )
+            return 1
+        time.sleep(max(0.05, safe_wait_interval))
+
+    # The worker owns the final condition read and the destructive action, so
+    # Hermes Agent updates cannot remove or bypass this safety boundary.
+    target = f"gui/{os.getuid()}/{_SERVICE_LABEL}"
+    try:
+        result = subprocess.run(
+            ["launchctl", "kickstart", "-k", target],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        message = f"WebUI launchd restart failed ({type(exc).__name__})."
+        _write_worker_completion(
+            completion_marker,
+            status="complete",
+            exit_code=1,
+            message=message,
+        )
+        return 1
+    message = "WebUI launchd restart completed." if result.returncode == 0 else "WebUI launchd restart failed."
+    _write_worker_completion(
+        completion_marker,
+        status="complete",
+        exit_code=result.returncode,
+        message=message,
+    )
+    return int(result.returncode)
 
 
 def note_stale_runtime(error, *, allow_queue: bool) -> dict[str, Any]:
@@ -436,3 +534,25 @@ def reconcile_healthy_runtime() -> None:
         if claim is None:
             _record_boot(attempts)
         _save_attempts(attempts)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Hermes WebUI runtime recovery worker")
+    parser.add_argument("--detached-worker", action="store_true")
+    parser.add_argument("--completion-marker", required=True)
+    parser.add_argument("--expected-boot-id", required=True)
+    parser.add_argument("--safe-wait-timeout", type=float, default=_AUTO_WAIT_SECONDS)
+    parser.add_argument("--safe-wait-interval", type=float, default=_AUTO_WAIT_INTERVAL_SECONDS)
+    args = parser.parse_args(argv)
+    if not args.detached_worker:
+        parser.error("only --detached-worker mode is supported")
+    return _run_detached_worker(
+        completion_marker=Path(args.completion_marker).expanduser(),
+        expected_boot_id=args.expected_boot_id,
+        safe_wait_timeout=args.safe_wait_timeout,
+        safe_wait_interval=args.safe_wait_interval,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

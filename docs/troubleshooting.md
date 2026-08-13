@@ -183,7 +183,7 @@ turn in the exhausted session instead of being blocked with recovery guidance.
 
 **Why.** WebUI currently imports `run_agent.AIAgent` into its long-lived Python process. Python keeps imported modules in memory. Continuing after a known Agent Git revision changes could combine cached modules from the old revision with source read from the new revision, producing misleading `ImportError`s or inconsistent runtime state. For local Agent-backed chat, WebUI therefore returns a retryable `409 agent_runtime_stale` before claiming or mutating session state instead of attempting a partial in-process reload. Gateway-backed chat runs in the gateway process and is not blocked by this WebUI-local check. Non-Git Agent installs preserve their existing behavior because there is no revision identity to compare.
 
-On the macOS launchd deployment whose service label is exactly `ai.hermes.webui`, a positively identified runtime-relevant revision mismatch also queues one detached restart through Hermes Agent's sanctioned `hermes_cli.restart_surfaces` helper. The failed request is never replayed and no session state is created or changed; retry remains a client action after the process comes back. Manual/dev, Docker, systemd, alternate-port, and otherwise unsupervised WebUI processes do not auto-restart. Unknown Git state also fails closed without restarting.
+On the macOS launchd deployment whose service label is exactly `ai.hermes.webui`, a positively identified runtime-relevant revision mismatch also queues one detached WebUI-owned recovery worker. The failed request is never replayed and no session state is created or changed; retry remains a client action after the process comes back. Manual/dev, Docker, systemd, alternate-port, and otherwise unsupervised WebUI processes do not auto-restart. Unknown Git state also fails closed without restarting. The worker and its destructive-boundary check live in the separately maintained WebUI checkout, so an Agent update cannot overwrite the recovery implementation.
 
 Automatic recovery is deliberately bounded and conservative:
 
@@ -203,7 +203,6 @@ Durable diagnostics live under the configured WebUI state directory (default `~/
 - `agent_runtime_restart_attempts.json` — capped attempt/outcome history and suppression state;
 - `agent_runtime_restart.log` — fresh subprocess enqueue/worker output;
 - `agent_runtime_restart_completion-<claim-id>.json` — terminal helper marker until reconciliation;
-- `~/.hermes/logs/restart-surfaces.log` — the sanctioned Agent restart helper log.
 
 A `reason` of `unsupervised_process`, `revision_unknown`, or `update_in_progress` means no automatic restart was queued. `restart_rate_suppressed` is sticky across process generations. After diagnosing and fixing the cause, manually restart WebUI and explicitly clear the cap by removing `agent_runtime_restart_attempts.json` from the WebUI state directory while WebUI is stopped. This is an operator filesystem action; there is intentionally no client-triggered reset/restart endpoint.
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import threading
 import types
 
@@ -171,6 +170,66 @@ def test_spawn_failure_is_durable_and_backed_off(recovery, monkeypatch):
     assert not recovery._STATE_PATH.exists()
     outcomes = [item["outcome"] for item in recovery._read_json(recovery._ATTEMPTS_PATH)["attempts"]]
     assert outcomes == ["queue_failed"]
+
+
+@pytest.mark.parametrize(
+    "health",
+    [
+        {"boot_id": "old", "active_runs": 0, "agent_runtime": {"stale": False}},
+        {"boot_id": "new", "active_runs": 0, "agent_runtime": {"stale": True}},
+    ],
+)
+def test_worker_aborts_when_condition_cleared(recovery, monkeypatch, health):
+    marker = recovery.STATE_DIR / "worker.json"
+    monkeypatch.setattr(recovery, "_read_health", lambda: health)
+    monkeypatch.setattr(
+        recovery.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("cleared condition must not restart launchd"),
+    )
+
+    result = recovery._run_detached_worker(
+        completion_marker=marker,
+        expected_boot_id="old",
+        safe_wait_timeout=1,
+        safe_wait_interval=0.01,
+    )
+
+    assert result == 0
+    assert recovery._read_json(marker)["status"] == "aborted_condition_cleared"
+
+
+def test_worker_rechecks_safe_boundary_and_restarts_exact_service(recovery, monkeypatch):
+    marker = recovery.STATE_DIR / "worker.json"
+    health = iter([
+        {"boot_id": "old", "active_runs": 1, "agent_runtime": {"stale": True}},
+        {"boot_id": "old", "active_runs": 0, "agent_runtime": {"stale": True}},
+    ])
+    commands = []
+    monkeypatch.setattr(recovery, "_read_health", lambda: next(health))
+    monkeypatch.setattr(recovery.time, "sleep", lambda _seconds: None)
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(recovery.subprocess, "run", run)
+
+    result = recovery._run_detached_worker(
+        completion_marker=marker,
+        expected_boot_id="old",
+        safe_wait_timeout=1,
+        safe_wait_interval=0.01,
+    )
+
+    assert result == 0
+    assert commands == [[
+        "launchctl",
+        "kickstart",
+        "-k",
+        f"gui/{os.getuid()}/ai.hermes.webui",
+    ]]
+    assert recovery._read_json(marker)["exit_code"] == 0
 
 
 def test_barrier_recovery_does_not_mutate_session_state(monkeypatch):
