@@ -6701,10 +6701,20 @@ def _prettify_model_label(model_id: str) -> str:
         module = __import__("hermes_cli.model_display", fromlist=["prettify_model_label"])
         label = module.prettify_model_label(model_id)
         if label:
-            return label
+            return _clean_model_display_aliases(model_id, label)
     except Exception:
         pass
-    return _prettify_model_label_fallback(model_id)
+    return _clean_model_display_aliases(model_id, _prettify_model_label_fallback(model_id))
+
+
+def _clean_model_display_aliases(model_id: str, label: str) -> str:
+    """Hide route-only aliases that are not part of a model's product name."""
+    raw = str(model_id or "").strip()
+    if raw.startswith("@") and ":" in raw:
+        raw = raw.split(":", 1)[1]
+    if raw.rsplit("/", 1)[-1].lower() == "gpt-daybreak-blue-latest":
+        return "Daybreak Blue"
+    return label
 
 
 def _get_label_for_model(model_id: str, existing_groups: list) -> str:
@@ -6815,6 +6825,26 @@ def _models_from_live_provider_ids(provider_id: str, live_ids: list[str]) -> lis
         label = formatter(mid_s) if formatter else _get_label_for_model(mid_s, [])
         models.append({"id": mid_s, "label": label})
     return models
+
+
+def _format_live_model_entries(provider_id: str, live_ids: list[str]) -> list[dict]:
+    """Format /api/models/live rows with the same stable IDs as /api/models."""
+    if provider_id in {"ollama", "ollama-cloud"}:
+        raw_entries = [
+            {"id": mid, "label": _format_ollama_label(mid)}
+            for mid in live_ids
+            if str(mid or "").strip()
+        ]
+    else:
+        raw_entries = _models_from_live_provider_ids(provider_id, live_ids)
+    entries = _apply_provider_prefix(raw_entries, provider_id, provider_id)
+    if _is_openai_family_provider(provider_id):
+        for entry in entries:
+            entry["supports_fast_tier"] = _model_supports_fast_tier_for_provider(
+                entry["id"],
+                provider_id,
+            )
+    return entries
 
 
 def _moa_preset_models_from_config(config_obj: dict | None = None) -> list[dict]:

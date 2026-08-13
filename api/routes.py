@@ -20345,28 +20345,9 @@ def _handle_live_models(handler, parsed):
         # Normalise to {id, label} — provider_model_ids() returns plain string IDs.
         # Reuse api.config's formatters so the initial /api/models payload and
         # background live enrichment agree, while retaining fast-tier metadata.
-        from api.config import (
-            _format_ollama_label as _fmt_ollama,
-            _get_label_for_model as _fmt_model,
-            _is_openai_family_provider as _is_fast_tier_provider,
-            _model_supports_fast_tier_for_provider,
-        )
+        from api.config import _format_live_model_entries
 
-        def _make_label(mid):
-            """Best-effort human label from a model ID string."""
-            if provider in ("ollama", "ollama-cloud"):
-                return _fmt_ollama(mid)
-            return _fmt_model(mid, [])
-
-        annotate_fast_tier = _is_fast_tier_provider(provider)
-        models_out = []
-        for mid in ids:
-            if not mid:
-                continue
-            entry = {"id": mid, "label": _make_label(mid)}
-            if annotate_fast_tier:
-                entry["supports_fast_tier"] = _model_supports_fast_tier_for_provider(mid, provider)
-            models_out.append(entry)
+        models_out = _format_live_model_entries(provider, ids)
         return _finish({"provider": provider, "models": models_out,
                         "count": len(models_out)})
 
