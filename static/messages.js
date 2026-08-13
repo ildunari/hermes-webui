@@ -2049,6 +2049,7 @@ function closeLiveStream(sessionId, streamId, source){
         uploaded:INFLIGHT[sessionId].uploaded||[],
         toolCalls:INFLIGHT[sessionId].toolCalls||[],
         lastAssistantText:INFLIGHT[sessionId].lastAssistantText||'',
+        lastAssistantPhases:Array.isArray(INFLIGHT[sessionId].lastAssistantPhases)?INFLIGHT[sessionId].lastAssistantPhases:[],
         lastReasoningText:INFLIGHT[sessionId].lastReasoningText||'',
         lastRunJournalSeq:INFLIGHT[sessionId].lastRunJournalSeq||0,
         lastRunJournalEventId:INFLIGHT[sessionId].lastRunJournalEventId||'',
@@ -2160,6 +2161,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   if(INFLIGHT[activeSid].currentActivityBurstId===undefined) INFLIGHT[activeSid].currentActivityBurstId=0;
   if(INFLIGHT[activeSid].currentLiveSegmentSeq===undefined) INFLIGHT[activeSid].currentLiveSegmentSeq=0;
   let assistantText='';
+  let assistantProsePhases=[];
   let reasoningText='';
   if(S.session&&S.session.session_id===activeSid&&S.activeStreamId===streamId&&typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
   const existingLive=LIVE_STREAMS[activeSid];
@@ -2221,6 +2223,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       || ''
     : '';
   assistantText = _lastLiveAssistant ? _lastLiveAssistant : '';
+  assistantProsePhases=reconnecting&&INFLIGHT[activeSid]&&Array.isArray(INFLIGHT[activeSid].lastAssistantPhases)
+    ? INFLIGHT[activeSid].lastAssistantPhases.map(part=>({...part}))
+    : [];
   reasoningText=_lastLiveReasoning ? _lastLiveReasoning : '';
   let liveReasoningText = reasoningText;
   let visibleInterimSnippets=[];
@@ -2372,6 +2377,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       uploaded:inflight.uploaded||[...uploaded],
       toolCalls:inflight.toolCalls||[],
       lastAssistantText:inflight.lastAssistantText||'',
+      lastAssistantPhases:Array.isArray(inflight.lastAssistantPhases)?inflight.lastAssistantPhases:[],
       lastReasoningText:inflight.lastReasoningText||'',
       lastRunJournalSeq:inflight.lastRunJournalSeq||0,
       lastRunJournalEventId:inflight.lastRunJournalEventId||'',
@@ -2576,6 +2582,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     const inflight=INFLIGHT[activeSid];
     if(!inflight) return;
     inflight.lastAssistantText=assistantText;
+    inflight.lastAssistantPhases=assistantProsePhases.map(part=>({...part}));
     inflight.lastReasoningText=reasoningText;
     if(!Array.isArray(inflight.messages)) inflight.messages=[];
     let assistantIdx=-1;
@@ -5534,7 +5541,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     source.addEventListener('token',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       const d=JSON.parse(e.data);
-      assistantText+=d.text;
+      const tokenText=String(d&&d.text!==undefined?d.text:'');
+      const tokenPhase=(d&&['provisional','commentary','final_answer'].includes(d.phase))?d.phase:null;
+      assistantText+=tokenText;
+      if(tokenPhase) assistantProsePhases.push({text:tokenText,phase:tokenPhase});
       syncInflightAssistantMessage();
       if(!S.session||S.session.session_id!==activeSid) return;
       _completeAutomaticCompressionOnLiveProgress(activeSid);

@@ -1027,6 +1027,9 @@ function _serverLiveSnapshotInflight(snapshot, uploaded){
       return next;
     });
   let lastAssistantText=String(snapshot.last_assistant_text||snapshot.lastAssistantText||'');
+  const lastAssistantPhases=Array.isArray(snapshot.assistant_prose_phases)
+    ? snapshot.assistant_prose_phases
+    : (Array.isArray(snapshot.lastAssistantPhases)?snapshot.lastAssistantPhases:[]);
   let lastReasoningText=String(snapshot.last_reasoning_text||snapshot.lastReasoningText||'');
   const lastLiveAssistant=[...messages].reverse().find(m=>m&&m.role==='assistant'&&m._live);
   if(lastLiveAssistant){
@@ -1061,6 +1064,7 @@ function _serverLiveSnapshotInflight(snapshot, uploaded){
     reattach:true,
     journalSnapshot:true,
     lastAssistantText,
+    lastAssistantPhases,
     lastReasoningText,
     lastRunJournalSeq:Number.isFinite(replayAfterSeq)?Math.max(0,replayAfterSeq):0,
     lastRunJournalEventId:String(snapshot.last_event_id||snapshot.lastEventId||''),

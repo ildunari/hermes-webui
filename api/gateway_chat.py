@@ -35,6 +35,7 @@ from api.config import (
 from api.helpers import _redact_text, redact_session_data
 from api.models import clear_process_wakeup_pause, get_session, merge_session_messages_append_only
 from api.run_journal import RunJournalWriter, bound_run_journal_snapshot_args
+from api.assistant_phase import assistant_token_payload, normalize_assistant_prose_phase
 from api.runtime_routing import normalize_runtime_routing_payload, settle_runtime_routing_summary
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,14 @@ def _gateway_runtime_routing_event(payload: Any) -> dict | None:
                 source = payload[key]
                 break
     return normalize_runtime_routing_payload(source)
+
+
+def _gateway_assistant_phase(payload: Any) -> str | None:
+    """Read only an explicit semantic phase from a structured Gateway event."""
+    if not isinstance(payload, dict):
+        return None
+    return normalize_assistant_prose_phase(payload.get("phase"))
+
 
 # Maps stream_id -> gateway run_id for approval response relay.
 _STREAM_RUN_IDS: dict[str, str] = {}
@@ -651,7 +660,10 @@ def _run_gateway_runs_api_streaming(
                     final_text += delta
                     if stream_id in STREAM_PARTIAL_TEXT:
                         STREAM_PARTIAL_TEXT[stream_id] += delta
-                    put_gateway_event("token", {"text": delta})
+                    put_gateway_event(
+                        "token",
+                        assistant_token_payload(delta, _gateway_assistant_phase(payload)),
+                    )
                 sse_event = "message"
                 continue
             if payload_event == "run.completed":
@@ -689,7 +701,10 @@ def _run_gateway_runs_api_streaming(
                 final_text += delta
                 if stream_id in STREAM_PARTIAL_TEXT:
                     STREAM_PARTIAL_TEXT[stream_id] += delta
-                put_gateway_event("token", {"text": delta})
+                put_gateway_event(
+                    "token",
+                    assistant_token_payload(delta, _gateway_assistant_phase(payload)),
+                )
             usage.update({k: v for k, v in _gateway_stream_usage(payload).items() if v})
     return final_text, usage
 
@@ -1166,7 +1181,10 @@ def _run_gateway_chat_streaming(
                         final_text += delta
                         if stream_id in STREAM_PARTIAL_TEXT:
                             STREAM_PARTIAL_TEXT[stream_id] += delta
-                        put_gateway_event("token", {"text": delta})
+                        # OpenAI-compatible chat/completions chunks do not own a
+                        # trustworthy semantic phase contract. Keep them legacy
+                        # unphased even if a generic provider adds lookalike data.
+                        put_gateway_event("token", assistant_token_payload(delta))
                     usage.update({k: v for k, v in _gateway_stream_usage(payload).items() if v})
             usage.update({k: v for k, v in _gateway_stream_usage(last_payload).items() if v})
         assistant_text = final_text.strip()

@@ -9050,6 +9050,7 @@ function _compactInflightState(state){
     uploaded:Array.isArray(state.uploaded)?state.uploaded.slice(-20):[],
     toolCalls,
     lastAssistantText:state.lastAssistantText||'',
+    lastAssistantPhases:Array.isArray(state.lastAssistantPhases)?state.lastAssistantPhases:[],
     lastReasoningText:state.lastReasoningText||'',
     lastRunJournalSeq:state.lastRunJournalSeq||0,
     lastRunJournalEventId:state.lastRunJournalEventId||'',

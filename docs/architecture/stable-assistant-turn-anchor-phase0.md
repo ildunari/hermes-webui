@@ -194,6 +194,15 @@ This slice is still inert. No current UI module consumes the activity scene.
 shadow feed only: Compact Worklog, Transparent Stream, `renderMessages()`,
 `S.messages`, `INFLIGHT`, and DOM continuity do not read from the registry yet.
 
+Token events may add an optional provider-neutral `phase` field to their existing
+`{"text": ...}` payload. Supported values are `provisional`, `commentary`, and
+`final_answer`. Missing or unknown values remain unphased (the legacy behavior),
+and clients must continue to accept text-only token payloads. A producer may set
+`phase` only when its runtime supplies trustworthy semantic metadata; generic
+provider streams are not classified by provider or model name. The field is
+preserved through the run journal, SSE replay, live journal snapshots, crash
+recovery, and browser `INFLIGHT` state.
+
 The feed intentionally skips `token` events. Token events can arrive at high
 frequency and would turn the anchor into a per-token append log before the
 renderer reconciliation slice has proven the row model. Reasoning deltas are

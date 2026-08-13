@@ -3291,6 +3291,7 @@ def _run_journal_live_snapshot(stream_id: str | None, *, handler=None) -> dict |
     )
 
     assistant_text = ""
+    assistant_prose_phases: list[dict] = []
     reasoning_text = ""
     messages: list[dict] = []
     tool_calls: list[dict] = []
@@ -3386,6 +3387,9 @@ def _run_journal_live_snapshot(stream_id: str | None, *, handler=None) -> dict |
             text = str(payload.get("text") or "")
             if text:
                 assistant_text += text
+                phase = normalize_assistant_prose_phase(payload.get("phase"))
+                if phase is not None:
+                    assistant_prose_phases.append({"text": text, "phase": phase})
                 fresh_segment = False
             continue
         if event_name == "reasoning":
@@ -3447,6 +3451,8 @@ def _run_journal_live_snapshot(stream_id: str | None, *, handler=None) -> dict |
         }
         if reasoning_text:
             message["reasoning"] = reasoning_text
+        if assistant_prose_phases:
+            message["_assistant_prose_phases"] = assistant_prose_phases
         if last_ts is not None:
             message["_ts"] = last_ts
         messages.append(message)
@@ -3785,6 +3791,7 @@ def _run_journal_live_snapshot(stream_id: str | None, *, handler=None) -> dict |
         "messages": messages,
         "tool_calls": tool_calls,
         "last_assistant_text": assistant_text,
+        "assistant_prose_phases": assistant_prose_phases,
         "last_reasoning_text": reasoning_text,
         "activity_burst_anchors": activity_burst_anchors,
         "current_activity_burst_id": current_activity_burst_id,
@@ -9853,6 +9860,7 @@ from api.streaming import (
     _strip_compact_echo_suffix,
 )
 from api.gateway_chat import _run_gateway_chat_streaming, webui_gateway_chat_enabled
+from api.assistant_phase import normalize_assistant_prose_phase
 from api.run_journal import (
     _parse_run_journal_event_id as _shared_parse_run_journal_event_id,
     bound_run_journal_snapshot_args,

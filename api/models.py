@@ -28,6 +28,7 @@ except ImportError:  # pragma: no cover
 
 import api.config as _cfg
 from api.compression_anchor import is_context_compression_marker
+from api.assistant_phase import normalize_assistant_prose_phase
 from api.process_wakeup import is_process_wakeup_control_text
 from api.config import (
     SESSION_DIR, SESSION_INDEX_FILE, SESSIONS, SESSIONS_MAX,
@@ -2732,6 +2733,7 @@ def _append_journaled_partial_output(
 
     appended_any = False
     assistant_parts: list[str] = []
+    assistant_phase_parts: list[dict] = []
     reasoning_parts: list[str] = []
     assistant_started_at: float | None = None
     current_assistant_idx: int | None = None
@@ -2794,11 +2796,13 @@ def _append_journaled_partial_output(
         return True
 
     def flush_assistant() -> int | None:
-        nonlocal appended_any, assistant_parts, reasoning_parts
+        nonlocal appended_any, assistant_parts, assistant_phase_parts, reasoning_parts
         nonlocal assistant_started_at, current_assistant_idx
         content = ''.join(assistant_parts).strip()
+        phase_parts = list(assistant_phase_parts)
         reasoning = ''.join(reasoning_parts).strip()
         assistant_parts = []
+        assistant_phase_parts = []
         reasoning_parts = []
         if not content and not reasoning:
             return current_assistant_idx
@@ -2854,6 +2858,8 @@ def _append_journaled_partial_output(
             '_recovered_from_run_journal': True,
             '_recovered_stream_id': stream_id,
         }
+        if phase_parts:
+            recovered_assistant['_assistant_prose_phases'] = phase_parts
         attach_display_reasoning(recovered_assistant, reasoning)
         session.messages.append(recovered_assistant)
         append_context_projection(recovered_assistant)
@@ -2927,6 +2933,9 @@ def _append_journaled_partial_output(
             if not assistant_parts and assistant_started_at is None:
                 assistant_started_at = created_at or time.time()
             assistant_parts.append(text)
+            phase = normalize_assistant_prose_phase(payload.get('phase'))
+            if phase is not None:
+                assistant_phase_parts.append({'text': text, 'phase': phase})
             continue
         if event_name == 'interim_assistant':
             if payload.get('already_streamed'):

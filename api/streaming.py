@@ -52,6 +52,7 @@ from api.compression_anchor import is_context_compression_marker, visible_messag
 from api.compression_recovery import stamp_compression_exhausted_recovery
 from api.metering import meter
 from api.run_journal import RunJournalWriter
+from api.assistant_phase import assistant_token_payload
 from api.runtime_routing import normalize_runtime_routing_payload, settle_runtime_routing_summary
 from api.todo_state import attach_todo_state, emit_todo_state
 from api.turn_journal import append_turn_journal_event_for_stream
@@ -8235,10 +8236,17 @@ def _run_agent_streaming(
                     break
                 return removed
 
-            def on_token(text):
+            def on_token(text, phase=None, **metadata):
                 nonlocal _token_sent
                 if text is None:
                     return  # end-of-stream sentinel
+                # Newer runtimes may attach a provider-neutral semantic phase.
+                # Preserve the one-argument callback contract, and only use an
+                # explicitly supplied phase (never infer one from provider/model).
+                if isinstance(phase, dict):
+                    phase = phase.get('phase')
+                if phase is None:
+                    phase = metadata.get('phase')
                 # #4729: visible output is starting — flush any buffered reasoning tail
                 # first so the live Thinking stream is complete before/at the transition.
                 _flush_reasoning_buffer()
@@ -8267,7 +8275,7 @@ def _run_agent_streaming(
                 # worth it for a recoverable staleness window.
                 if stream_id in STREAM_PARTIAL_TEXT:
                     STREAM_PARTIAL_TEXT[stream_id] += str(text)
-                put('token', {'text': text})
+                put('token', assistant_token_payload(text, phase))
                 # Update live throughput from stream delta callbacks, not from
                 # byte/character length. If a backend cannot provide live deltas,
                 # the frontend hides TPS rather than showing an estimate.
