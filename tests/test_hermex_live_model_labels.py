@@ -26,10 +26,18 @@ def test_live_model_entries_keep_stable_provider_ids_and_friendly_labels():
 def test_gemini_effort_routes_keep_their_wire_id_but_hide_the_effort_suffix():
     entries = config._format_live_model_entries(
         "vibeproxy",
-        ["gemini-3.6-flash-high", "gemini-3.7-flash-high"],
+        [
+            "gemini-3.1-pro-low",
+            "gemini-3.6-flash-high",
+            "gemini-3.7-flash-high",
+        ],
     )
 
     assert entries == [
+        {
+            "id": "@vibeproxy:gemini-3.1-pro-low",
+            "label": "Gemini 3.1 Pro",
+        },
         {
             "id": "@vibeproxy:gemini-3.6-flash-high",
             "label": "Gemini 3.6 Flash",
