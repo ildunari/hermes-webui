@@ -9747,6 +9747,61 @@ def _pre_compression_continuation_session_id(session) -> str | None:
     rows.extend(_child_rows_from_sidecars(memory_seen_ids))
     return _resolve_from_rows(rows)
 
+
+def _resolve_writable_compression_tip(session):
+    """Return the live WebUI sidecar for a stale compressed session id.
+
+    A server-side process wakeup can rotate the Agent session while no browser is
+    attached to consume the ``compressed`` SSE handoff.  The browser then posts
+    its still-open root id on the next human turn.  state.db is authoritative for
+    whether that root ended by compression, including repeated rotations where an
+    intermediate WebUI sidecar missed its snapshot marker, so resolve the lineage
+    there before any new write starts.
+
+    Fail closed to the requested sidecar on lookup errors.  A resolved target is
+    accepted only when it has a persisted WebUI sidecar in the same profile.
+    """
+    requested_sid = _safe_first(getattr(session, "session_id", None))
+    profile = getattr(session, "profile", None)
+    if not requested_sid:
+        return session
+    db = None
+    try:
+        from api.profiles import get_hermes_home_for_profile
+        from hermes_state import SessionDB
+
+        db_path = Path(get_hermes_home_for_profile(str(profile or "default"))) / "state.db"
+        if not db_path.exists():
+            return session
+        db = SessionDB(db_path=db_path)
+        tip_sid = _safe_first(db.resolve_resume_session_id(requested_sid))
+        if not tip_sid or tip_sid == requested_sid or not is_safe_session_id(tip_sid):
+            return session
+        tip = get_session(tip_sid)
+        if not _profiles_match(getattr(tip, "profile", None), profile):
+            return session
+        if not (SESSION_DIR / f"{tip_sid}.json").exists():
+            return session
+        logger.info(
+            "Resolved stale compressed WebUI session %s to live continuation %s",
+            requested_sid,
+            tip_sid,
+        )
+        return tip
+    except Exception:
+        logger.debug(
+            "Failed to resolve writable compression continuation for %s",
+            requested_sid,
+            exc_info=True,
+        )
+        return session
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                logger.debug("Failed to close compression-tip SessionDB", exc_info=True)
+
 from api.workspace import (
     load_workspaces,
     save_workspaces,
@@ -21429,8 +21484,6 @@ def _start_chat_stream_for_session(
     wakeup_id = str(process_wakeup_id or "").strip()
     full_wakeup_payload = None
     if wakeup_id:
-        from api.process_wakeup_store import reserve_pending_process_wakeup
-
         full_wakeup_payload = {
             "wakeup_id": wakeup_id,
             "session_id": s.session_id,
@@ -21450,18 +21503,6 @@ def _start_chat_stream_for_session(
                 else {}
             ),
         }
-        try:
-            existing_wakeup = reserve_pending_process_wakeup(full_wakeup_payload)
-        except (TypeError, ValueError) as exc:
-            return {"error": str(exc), "_status": 409}
-        if existing_wakeup.state in {"started", "completed"}:
-            return {
-                "stream_id": existing_wakeup.stream_id,
-                "session_id": existing_wakeup.session_id,
-                "already_accepted": True,
-                "process_wakeup_state": existing_wakeup.state,
-                "_status": 200,
-            }
     # Prevent duplicate runs in the same session while a stream is still active.
     # This commonly happens after page refresh/reconnect races and can produce
     # duplicated clarify cards for what appears to be a single user request.
@@ -21498,6 +21539,16 @@ def _start_chat_stream_for_session(
     diag.stage("session_lock_wait") if diag else None
     while True:
         with session_lock:
+            writable = _resolve_writable_compression_tip(s)
+            if writable.session_id != s.session_id:
+                # Compression won the race between route-level resolution and
+                # turn admission. Release the old lock, then retry under the
+                # continuation lock before reserving or persisting anything.
+                s = writable
+                session_lock = _get_session_agent_lock(s.session_id)
+                if full_wakeup_payload is not None:
+                    full_wakeup_payload["session_id"] = s.session_id
+                continue
             if wakeup_id:
                 from api.process_wakeup_store import reserve_pending_process_wakeup
 
@@ -21983,6 +22034,7 @@ def start_session_turn(
         s = get_session(session_id)
     except KeyError:
         return {"error": "Session not found", "_status": 404}
+    requested_session_id = s.session_id
     wakeup_id = str(process_wakeup_id or "").strip()
     if wakeup_id:
         from api.process_wakeup_store import validate_process_wakeup_replay
@@ -21990,7 +22042,7 @@ def start_session_turn(
         try:
             existing_wakeup = validate_process_wakeup_replay(
                 wakeup_id,
-                session_id=s.session_id,
+                session_id=requested_session_id,
                 message=msg,
                 source=turn_source,
                 durable_event=process_wakeup_payload,
@@ -22010,6 +22062,9 @@ def start_session_turn(
             # not rebuild a failed pre-start launch from session settings that
             # may have changed while the Agent row was waiting to retry.
             return resume_pending_process_wakeup(existing_wakeup)
+
+    s = _resolve_writable_compression_tip(s)
+    session_id = s.session_id
 
     try:
         workspace = _resolve_chat_workspace_with_recovery(s, None)
@@ -22734,6 +22789,7 @@ def _handle_chat_start(handler, body, diag=None):
                 pass
         except PermissionError:
             return bad(handler, "Read-only imported sessions cannot be continued from WebUI", 403)
+        s = _resolve_writable_compression_tip(s)
         diag.stage("validate_profile") if diag else None
         requested_profile = str(body.get("profile") or "").strip()
         active_profile = _get_active_profile_name()
