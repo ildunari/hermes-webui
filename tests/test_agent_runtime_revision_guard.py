@@ -280,6 +280,43 @@ def test_known_revision_becoming_unreadable_fails_closed(monkeypatch):
     assert exc_info.value.positively_identified is False
 
 
+def test_git_probe_retries_one_transient_timeout(monkeypatch):
+    """A briefly starved WebUI must not misreport a healthy checkout as updated."""
+    from api import agent_runtime
+
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(command, 2)
+        return types.SimpleNamespace(returncode=0, stdout="healthy\n")
+
+    monkeypatch.setattr(agent_runtime.subprocess, "run", run)
+
+    result = agent_runtime._run_git_probe(["git", "rev-parse", "HEAD"])
+
+    assert result is not None
+    assert result.stdout.strip() == "healthy"
+    assert len(calls) == 2
+
+
+def test_git_probe_still_fails_closed_after_repeated_timeouts(monkeypatch):
+    """The retry is bounded; persistent Git failure remains unreadable."""
+    from api import agent_runtime
+
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        raise subprocess.TimeoutExpired(command, 2)
+
+    monkeypatch.setattr(agent_runtime.subprocess, "run", run)
+
+    assert agent_runtime._run_git_probe(["git", "rev-parse", "HEAD"]) is None
+    assert len(calls) == agent_runtime._GIT_PROBE_ATTEMPTS
+
+
 def test_positive_revision_mismatch_carries_restart_metadata(monkeypatch, tmp_path):
     from api import agent_runtime
 

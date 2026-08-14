@@ -26,6 +26,33 @@ _RESTART_MESSAGE = (
 # long-lived WebUI Python process.  Desktop-only commits therefore cannot create
 # a mixed Python runtime and must not make every WebUI chat return HTTP 409.
 _RUNTIME_IRRELEVANT_PATHS = ("apps/desktop/**",)
+_GIT_PROBE_TIMEOUT_SECONDS = 2
+_GIT_PROBE_ATTEMPTS = 2
+
+
+def _run_git_probe(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+    """Run a small read-only Git probe, retrying one transient timeout.
+
+    The WebUI can be busy enough that process startup occasionally exceeds the
+    two-second bound even though the checkout is healthy.  One retry keeps that
+    scheduling hiccup from masquerading as a source revision change while the
+    guard still fails closed when Git remains unreadable.
+    """
+    for attempt in range(_GIT_PROBE_ATTEMPTS):
+        try:
+            return subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=_GIT_PROBE_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            if attempt + 1 == _GIT_PROBE_ATTEMPTS:
+                return None
+        except OSError:
+            return None
+    return None
 
 
 def _read_agent_revision(
@@ -47,44 +74,34 @@ def _read_agent_revision(
         except (OSError, RuntimeError, TypeError):
             return None
 
+    worktree_result = _run_git_probe(
+        ["git", "-C", str(agent_dir), "rev-parse", "--show-toplevel"]
+    )
+    if worktree_result is None or worktree_result.returncode != 0:
+        return None
     try:
-        worktree_result = subprocess.run(
-            ["git", "-C", str(agent_dir), "rev-parse", "--show-toplevel"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        if worktree_result.returncode != 0:
-            return None
         worktree = Path(worktree_result.stdout.strip()).resolve()
         relative_module = module_path.relative_to(worktree).as_posix()
-        tracked_result = subprocess.run(
-            [
-                "git",
-                "--literal-pathspecs",
-                "-C",
-                str(worktree),
-                "ls-files",
-                "--error-unmatch",
-                "--",
-                relative_module,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        if tracked_result.returncode != 0:
-            return None
-        revision_result = subprocess.run(
-            ["git", "-C", str(worktree), "rev-parse", "--verify", "HEAD"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError):
+        return None
+    tracked_result = _run_git_probe(
+        [
+            "git",
+            "--literal-pathspecs",
+            "-C",
+            str(worktree),
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            relative_module,
+        ]
+    )
+    if tracked_result is None or tracked_result.returncode != 0:
+        return None
+    revision_result = _run_git_probe(
+        ["git", "-C", str(worktree), "rev-parse", "--verify", "HEAD"]
+    )
+    if revision_result is None:
         return None
 
     revision = revision_result.stdout.strip()
@@ -116,15 +133,8 @@ def _agent_runtime_changed(
         ".",
     ]
     cmd.extend(f":(exclude){path}" for path in _RUNTIME_IRRELEVANT_PATHS)
-    try:
-        result = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+    result = _run_git_probe(cmd)
+    if result is None:
         return None
     if result.returncode == 0:
         return False
