@@ -57,12 +57,17 @@ def test_glm_5_2_preserves_none_sentinel():
 
 @pytest.mark.parametrize(
     "model_id",
-    ["glm-5.3", "glm-5.2-air", "glm-6-pro", "glm-6", "glm-5.2.1"],
+    ["glm-5.2-air", "glm-6-pro", "glm-6", "glm-5.2.1"],
 )
 def test_future_glm_5_2_plus_keeps_full_ladder(model_id):
     """Forward-compat: any GLM >= 5.2 must keep the full ladder."""
     efforts = cfg.resolve_model_reasoning_efforts(model_id, provider_id="zai")
     assert set(efforts) >= {"low", "medium", "high", "max"}
+
+
+def test_glm_5_3_exposes_only_native_forced_effort_ladder():
+    efforts = cfg.resolve_model_reasoning_efforts("glm-5.3", provider_id="zai")
+    assert efforts == ["low", "high", "max"]
 
 
 # ── Bug 1: pre-5.2 GLM models must NOT advertise reasoning_effort ────────────────
@@ -118,7 +123,7 @@ def test_glm_4_7_air_forced_thinking_drops_entire_ladder():
         # GLM-5.2+ → effort ladder + thinking toggle
         ("glm-5.2", "effort"),
         ("glm-5.2-air", "effort"),
-        ("glm-5.3", "effort"),
+        ("glm-5.3", "forced_effort"),
         ("glm-6", "effort"),
         # GLM-4.5 up to (but not including) 5.2 → thinking toggle only
         ("glm-5.1", "thinking"),
@@ -176,6 +181,13 @@ def test_glm_5_2_status_offers_effort_ladder_and_toggle():
         "minimal", "low", "medium", "high", "xhigh", "max"
     }
     assert st["supports_thinking_toggle"] is True
+
+
+def test_glm_5_3_status_offers_effort_without_thinking_toggle():
+    st = _reasoning_status("glm-5.3")
+    assert st["supports_reasoning_effort"] is True
+    assert st["supported_efforts"] == ["low", "high", "max"]
+    assert st["supports_thinking_toggle"] is False
 
 
 @pytest.mark.parametrize(
@@ -307,6 +319,34 @@ def test_coerce_preserves_levels_for_glm_5_2():
         assert coerced == level, (
             f"glm-5.2 supports '{level}'; got {coerced!r}"
         )
+
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        ("none", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "max"),
+        ("max", "max"),
+    ],
+)
+def test_coerce_glm_5_3_to_native_forced_effort_ladder(level, expected):
+    assert cfg.coerce_reasoning_effort_for_model(
+        level, "glm-5.3", provider_id="zai"
+    ) == expected
+
+
+def test_resolve_does_not_reattach_none_for_glm_5_3():
+    import unittest.mock as mock
+
+    raw = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    with mock.patch("api.config._resolve_model_reasoning_efforts_impl", return_value=raw):
+        assert cfg.resolve_model_reasoning_efforts(
+            "glm-5.3", provider_id="zai"
+        ) == ["low", "high", "max"]
 
 
 @pytest.mark.parametrize("alias", ["glm", "z-ai", "z.ai", "zhipu"])

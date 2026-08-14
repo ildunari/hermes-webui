@@ -1149,6 +1149,7 @@ _FALLBACK_MODELS = [
     {"provider": "MiniMax",   "id": "minimax/MiniMax-M2.7",             "label": "MiniMax M2.7"},
     {"provider": "MiniMax",   "id": "minimax/MiniMax-M2.7-highspeed",   "label": "MiniMax M2.7 Highspeed"},
     # Z.AI / GLM
+    {"provider": "Z.AI",      "id": "zai/glm-5.3",                      "label": "GLM-5.3"},
     {"provider": "Z.AI",      "id": "zai/glm-5.2",                      "label": "GLM-5.2"},
     {"provider": "Z.AI",      "id": "zai/glm-5.1",                      "label": "GLM-5.1"},
     {"provider": "Z.AI",      "id": "zai/glm-5",                        "label": "GLM-5"},
@@ -1738,6 +1739,7 @@ _PROVIDER_MODELS = {
         {"id": "@nous:google/gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro Preview (via Nous)"},
     ],
     "zai": [
+        {"id": "glm-5.3", "label": "GLM-5.3"},
         {"id": "glm-5.2", "label": "GLM-5.2"},
         {"id": "glm-5.1", "label": "GLM-5.1"},
         {"id": "glm-5", "label": "GLM-5"},
@@ -3455,14 +3457,15 @@ def _nested_gateway_route_reasoning(model: str) -> bool:
     return False
 
 
-def _zai_glm_classification(model_id: str, provider_id: str) -> str | None:
+def _zai_glm_classification(model_id: str | None, provider_id: str | None) -> str | None:
     """Classify a model on the native ``zai`` endpoint into a Z.AI capability tier.
 
     Returns one of:
 
-    * ``"effort"``  — accepts the ``reasoning_effort`` intensity ladder
-      (GLM-5.2+; Z.AI's max/xhigh/high/medium/low/minimal values match
-      ``VALID_REASONING_EFFORTS`` exactly).
+    * ``"effort"``  — accepts the ``reasoning_effort`` intensity ladder and
+      permits thinking to be disabled (GLM-5.2).
+    * ``"forced_effort"`` — accepts an effort ladder but forces thinking on
+      (GLM-5.3; native choices are low/high/max).
     * ``"thinking"`` — does NOT accept the effort ladder but DOES accept the
       ``thinking: {"type": "enabled"|"disabled"}`` on/off toggle (GLM-4.5,
       4.5-air/flash, 4.6, 5, 5.1, 5-turbo, and other 4.5+ non-4.7 GLM models).
@@ -3474,8 +3477,8 @@ def _zai_glm_classification(model_id: str, provider_id: str) -> str | None:
 
     Scoped to the native ``zai`` endpoint (aliases ``glm``/``z-ai``/``z.ai``/
     ``zhipu`` all resolve to ``zai`` via ``_resolve_provider_alias``). Per
-    docs.z.ai: ``thinking`` is supported by GLM-4.5+ (4.7 forces it on),
-    ``reasoning_effort`` is GLM-5.2+ exclusive.
+    docs.z.ai: ``thinking`` is supported by GLM-4.5+ (4.7 and 5.3 force it on),
+    while ``reasoning_effort`` is available on GLM-5.2+.
 
     Shared by ``_filter_reasoning_efforts_for_provider`` (UI dropdown options),
     ``coerce_reasoning_effort_for_model`` (what is actually sent to Z.AI), and
@@ -3488,6 +3491,9 @@ def _zai_glm_classification(model_id: str, provider_id: str) -> str | None:
     bare = _strip_provider_hint_for_reasoning(str(model_id or "")).lower().rsplit("/", 1)[-1]
     if "glm" not in bare:
         return None
+    # GLM-5.3 accepts low/high/max effort but rejects thinking.type=disabled.
+    if bare.startswith("glm-5.3"):
+        return "forced_effort"
     # GLM-4.7 family: forced thinking — reasoning is not configurable at all.
     if bare.startswith("glm-4.7"):
         return "forced"
@@ -3521,7 +3527,7 @@ def _zai_glm_reasoning_efforts_supported(model_id: str, provider_id: str) -> boo
     cls = _zai_glm_classification(model_id, provider_id)
     if cls is None:
         return None
-    return cls == "effort"
+    return cls in {"effort", "forced_effort"}
 
 
 def _zai_glm_thinking_toggle_supported(model_id: str, provider_id: str) -> bool | None:
@@ -3557,6 +3563,8 @@ def _filter_reasoning_efforts_for_provider(
     normalized = list(dict.fromkeys(normalized))
     provider = _resolve_provider_alias(str(provider_id or "").strip().lower())
     bare = _strip_provider_hint_for_reasoning(model_id).lower().rsplit("/", 1)[-1]
+    if provider == "zai" and bare.startswith("glm-5.3"):
+        return [eff for eff in normalized if eff in {"low", "high", "max"}]
     # OpenAI-family lanes (Codex, direct OpenAI, Azure Foundry) cap GPT-5 at xhigh
     # and o-series at high — 'max' is a WebUI-only level none of them accept.
     if provider in {"openai-codex", "openai", "openai-api", "azure-foundry", "azure-openai", "azure"}:
@@ -3925,7 +3933,8 @@ def resolve_model_reasoning_efforts(
     # disabled, so the 'none' sentinel must NOT appear in their supported list —
     # otherwise the UI offers an "off" option that has no effect and contradicts
     # the forced-tier contract. (#6219 round-3)
-    if _zai_glm_classification(model_id, provider_id) == "forced":
+    zai_class = _zai_glm_classification(model_id, provider_id)
+    if zai_class == "forced":
         return []
     # Preserve any explicit 'none' sentinel (valid UI option = "no reasoning");
     # the ceiling filter only knows the reasoning LEVELS.
@@ -3933,7 +3942,7 @@ def resolve_model_reasoning_efforts(
     filtered = _filter_reasoning_efforts_for_provider(
         [e for e in raw if e != "none"], str(model_id or ""), str(provider_id or "")
     )
-    if had_none:
+    if had_none and zai_class != "forced_effort":
         # Keep 'none' in its original leading position if it was there.
         return ["none", *filtered] if raw and raw[0] == "none" else [*filtered, "none"]
     return filtered
@@ -4090,12 +4099,20 @@ def coerce_reasoning_effort_for_model(
     raw = str(effort or "").strip().lower()
     if not raw:
         return ""
+    zai_class = _zai_glm_classification(model_id, provider_id)
+    if zai_class == "forced_effort":
+        if raw in {"none", "minimal", "low"}:
+            return "low"
+        if raw in {"medium", "high"}:
+            return "high"
+        if raw in {"xhigh", "max"}:
+            return "max"
     # Forced-thinking models (GLM-4.7 on native zai) cannot have reasoning
     # disabled at all — a stored 'none' must coerce to '' (provider default =
     # thinking on) so streaming does not build disabled reasoning for a model
     # that forces thinking on regardless. Checked BEFORE the generic 'none'
     # early-return below so the forced-tier contract wins. (#6219 round-3)
-    if raw == "none" and _zai_glm_classification(model_id, provider_id) == "forced":
+    if raw == "none" and zai_class == "forced":
         return ""
     if raw == "none":
         return "none"
@@ -4229,7 +4246,9 @@ def get_reasoning_status(
     zai_thinking = _zai_glm_thinking_toggle_supported(
         resolve_model, resolve_provider
     )
-    supports_thinking_toggle = bool(supported_efforts) or (zai_thinking is True)
+    supports_thinking_toggle = (
+        bool(supported_efforts) and zai_thinking is not False
+    ) or (zai_thinking is True)
     return {
         # Match CLI default (True if unset in config.yaml)
         "show_reasoning": bool(show_raw) if isinstance(show_raw, bool) else True,
