@@ -108,6 +108,17 @@ def _read_agent_revision(
     return revision if revision_result.returncode == 0 and revision else None
 
 
+def _read_current_agent_revision(agent_dir: Path) -> str | None:
+    """Read HEAD after the loaded module path was validated at capture time."""
+    result = _run_git_probe(
+        ["git", "-C", str(agent_dir), "rev-parse", "--verify", "HEAD"]
+    )
+    if result is None:
+        return None
+    revision = result.stdout.strip()
+    return revision if result.returncode == 0 and revision else None
+
+
 def _agent_runtime_changed(
     agent_dir: Path,
     loaded_revision: str,
@@ -217,10 +228,7 @@ def ensure_agent_runtime_current() -> None:
             loaded_revision=_AGENT_REVISION,
             positively_identified=False,
         )
-    current_revision = _read_agent_revision(
-        _AGENT_SOURCE_DIR,
-        module_path=_AGENT_MODULE_PATH,
-    )
+    current_revision = _read_current_agent_revision(_AGENT_SOURCE_DIR)
     changed = None
     if current_revision is not None:
         changed = _agent_runtime_changed(
@@ -250,10 +258,7 @@ def agent_runtime_status() -> dict:
                 "stale": True,
                 "positively_identified": False,
             }
-        current_revision = _read_agent_revision(
-            _AGENT_SOURCE_DIR,
-            module_path=_AGENT_MODULE_PATH,
-        )
+        current_revision = _read_current_agent_revision(_AGENT_SOURCE_DIR)
         if current_revision is None:
             stale = True
         else:

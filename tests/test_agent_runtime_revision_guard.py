@@ -268,8 +268,8 @@ def test_known_revision_becoming_unreadable_fails_closed(monkeypatch):
     monkeypatch.setattr(agent_runtime, "_AGENT_REVISION", "known-revision")
     monkeypatch.setattr(
         agent_runtime,
-        "_read_agent_revision",
-        lambda _path, **_kwargs: None,
+        "_read_current_agent_revision",
+        lambda _path: None,
     )
 
     with pytest.raises(agent_runtime.AgentRuntimeChangedError) as exc_info:
@@ -325,8 +325,8 @@ def test_positive_revision_mismatch_carries_restart_metadata(monkeypatch, tmp_pa
     monkeypatch.setattr(agent_runtime, "_AGENT_REVISION", "a" * 40)
     monkeypatch.setattr(
         agent_runtime,
-        "_read_agent_revision",
-        lambda _path, **_kwargs: "b" * 40,
+        "_read_current_agent_revision",
+        lambda _path: "b" * 40,
     )
     monkeypatch.setattr(agent_runtime, "_agent_runtime_changed", lambda *_args: True)
 
@@ -354,8 +354,8 @@ def test_import_recapture_cannot_downgrade_known_revision(monkeypatch, tmp_path:
     revisions = iter(("known-revision", None))
     monkeypatch.setattr(
         agent_runtime,
-        "_read_agent_revision",
-        lambda _path, **_kwargs: next(revisions),
+        "_read_current_agent_revision",
+        lambda _path: next(revisions),
     )
 
     with pytest.raises(agent_runtime.AgentRuntimeChangedError):
