@@ -169,19 +169,24 @@ def store_client_diagnostic(
     path = directory / f"{report['report_id']}.json"
     with _LOCK:
         directory.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(directory, 0o700)
-        except OSError:
-            pass
+        os.chmod(directory, 0o700)
+        if directory.stat().st_mode & 0o777 != 0o700:
+            raise OSError("diagnostic directory permissions are not private")
         created = not path.exists()
         if created:
-            _atomic_write_text(path, encoded)
             try:
+                _atomic_write_text(path, encoded)
                 os.chmod(path, 0o600)
+                if path.stat().st_mode & 0o777 != 0o600:
+                    raise OSError("diagnostic report permissions are not private")
             except OSError:
-                pass
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                raise
         _prune(directory, now=received_at)
-        metadata = _metadata(path, report)
+        metadata = _metadata(path, report if created else None)
     if metadata is None:
         raise OSError("diagnostic report could not be persisted")
     return metadata, created
@@ -201,9 +206,12 @@ def read_client_diagnostic(report_id: str, *, root: Path | None = None) -> dict[
     clean_id = _bounded_text(report_id, 96)
     if not clean_id or not _REPORT_ID_RE.fullmatch(clean_id):
         return None
-    path = _storage_dir(root) / f"{clean_id}.json"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return None
+    directory = _storage_dir(root)
+    path = directory / f"{clean_id}.json"
+    with _LOCK:
+        _prune(directory)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None
     return payload if isinstance(payload, dict) else None

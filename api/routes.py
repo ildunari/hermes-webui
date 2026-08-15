@@ -6323,7 +6323,7 @@ def _handle_client_diagnostic_upload(handler) -> bool:
     try:
         body = json.loads(raw.decode("utf-8"))
         metadata, created = store_client_diagnostic(body)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return bad(handler, "Invalid diagnostic JSON", status=400)
     except ClientDiagnosticError as exc:
         return bad(handler, str(exc), status=400)

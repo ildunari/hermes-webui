@@ -46,6 +46,7 @@ def test_store_is_idempotent_and_does_not_replace_original(tmp_path):
     assert created is True
     assert created_again is False
     assert original["report_id"] == duplicate["report_id"]
+    assert duplicate["app"]["build"] == "42"
     stored = diagnostics.read_client_diagnostic(original["report_id"], root=tmp_path)
     assert stored["app"]["build"] == "42"
 
@@ -88,6 +89,17 @@ def test_retention_prunes_old_and_over_count_reports(tmp_path, monkeypatch):
     assert not oldest.exists()
 
 
+def test_read_prunes_expired_report_before_returning_it(tmp_path):
+    report_id = "metricreport_0123456789abcdef"
+    diagnostics.store_client_diagnostic(_report(report_id), root=tmp_path)
+    path = tmp_path / "client-diagnostics" / "hermex" / f"{report_id}.json"
+    expired = time.time() - diagnostics.CLIENT_DIAGNOSTIC_MAX_AGE_SECONDS - 1
+    os.utime(path, (expired, expired))
+
+    assert diagnostics.read_client_diagnostic(report_id, root=tmp_path) is None
+    assert not path.exists()
+
+
 def test_route_uploads_without_logging_payload(monkeypatch, tmp_path, caplog):
     monkeypatch.setattr(diagnostics, "get_active_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(routes, "_check_csrf", lambda _handler: True)
@@ -128,6 +140,25 @@ def test_route_rejects_oversize_before_unbounded_read(monkeypatch):
     assert routes.handle_post(handler, SimpleNamespace(path="/api/client-diagnostics")) is True
     assert captured["status"] == 413
     assert handler.close_connection is True
+
+
+def test_route_rejects_pathologically_nested_json(monkeypatch):
+    monkeypatch.setattr(routes, "_check_csrf", lambda _handler: True)
+    captured = {}
+    monkeypatch.setattr(
+        routes,
+        "bad",
+        lambda _handler, message, status=400: captured.update(message=message, status=status) or True,
+    )
+    raw = ("[" * 1500 + "0" + "]" * 1500).encode()
+    handler = SimpleNamespace(
+        headers={"Content-Length": str(len(raw))},
+        rfile=BytesIO(raw),
+        close_connection=False,
+    )
+
+    assert routes.handle_post(handler, SimpleNamespace(path="/api/client-diagnostics")) is True
+    assert captured["status"] == 400
 
 
 def test_get_routes_list_metadata_and_fetch_one(monkeypatch, tmp_path):
