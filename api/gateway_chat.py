@@ -35,10 +35,29 @@ from api.config import (
 from api.helpers import _redact_text, redact_session_data
 from api.models import clear_process_wakeup_pause, get_session, merge_session_messages_append_only
 from api.run_journal import RunJournalWriter, bound_run_journal_snapshot_args
+from api.subagents import note_subagent_cursor, upsert_subagent_event
 from api.assistant_phase import assistant_token_payload, normalize_assistant_prose_phase
 from api.runtime_routing import normalize_runtime_routing_payload, settle_runtime_routing_summary
 
 logger = logging.getLogger(__name__)
+
+
+def _relay_gateway_subagent_event(event_name, payload, *, session_id, stream_id, put_event) -> bool:
+    """Consume Gateway child events into the parent-scoped compact contract."""
+    raw_name = str(event_name or "").strip()
+    if not (raw_name.startswith("subagent.") or raw_name.startswith("subagent_")):
+        return False
+    normalized = upsert_subagent_event(
+        raw_name,
+        payload,
+        parent_session_id=session_id,
+        parent_run_id=stream_id,
+    )
+    if normalized is not None:
+        put_event("subagent.upsert", normalized)
+    # Unsupported or malformed child events are still consumed: they must not
+    # fall through and become ordinary parent tool/reasoning cards.
+    return True
 
 
 def _gateway_runtime_routing_event(payload: Any) -> dict | None:
@@ -606,6 +625,15 @@ def _run_gateway_runs_api_streaming(
             except json.JSONDecodeError:
                 continue
             payload_event = str(payload.get("event") or payload.get("type") or sse_event).strip() or "message"
+            if _relay_gateway_subagent_event(
+                payload_event,
+                payload,
+                session_id=session_id,
+                stream_id=stream_id,
+                put_event=put_gateway_event,
+            ):
+                sse_event = "message"
+                continue
             if payload_event == "runtime.routing":
                 routing_data = _gateway_runtime_routing_event(payload)
                 if routing_data:
@@ -884,7 +912,7 @@ def _run_gateway_chat_streaming(
     runs_api_pending_marked = True
 
     def put_gateway_event(event, data):
-        if cancel_event.is_set() and not success_writeback_committed and event not in ("cancel", "error", "apperror"):
+        if cancel_event.is_set() and not success_writeback_committed and event not in ("cancel", "error", "apperror", "subagent.upsert"):
             return
         if event == "runtime_routing":
             normalized = normalize_runtime_routing_payload(data)
@@ -902,6 +930,8 @@ def _run_gateway_chat_streaming(
                 event_id = (journaled or {}).get("event_id") if isinstance(journaled, dict) else None
                 if event_id:
                     STREAM_LAST_EVENT_ID[stream_id] = event_id
+                    if event == "subagent.upsert":
+                        note_subagent_cursor(session_id, event_id)
             except Exception:
                 logger.debug("Failed to append gateway event %s for stream %s", event, stream_id, exc_info=True)
         if event_id and hasattr(q, "note_last_event_id"):
@@ -1097,6 +1127,15 @@ def _run_gateway_chat_streaming(
                     except json.JSONDecodeError:
                         continue
                     _payload_event = str(payload.get("event") or payload.get("type") or sse_event).strip()
+                    if _relay_gateway_subagent_event(
+                        _payload_event,
+                        payload,
+                        session_id=session_id,
+                        stream_id=stream_id,
+                        put_event=put_gateway_event,
+                    ):
+                        sse_event = "message"
+                        continue
                     if _payload_event == "run.completed" and isinstance(payload.get("runtime_routing"), dict):
                         routing_data = _gateway_runtime_routing_event(payload.get("runtime_routing"))
                         if routing_data:

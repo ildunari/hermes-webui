@@ -9872,6 +9872,7 @@ from api.run_journal import (
     session_journal_fingerprint,
     stale_interrupted_event,
 )
+from api.subagents import read_subagent_snapshot
 from api.todo_state import attach_todo_state
 from api.providers import (
     get_providers,
@@ -13672,6 +13673,10 @@ def handle_get(handler, parsed) -> bool:
     if parsed.path == '/api/sessions/events':
         return _handle_session_events_stream(handler)
 
+    subagents_session_id = _session_subagents_path_session_id(parsed.path)
+    if subagents_session_id is not None:
+        return _handle_session_subagents_snapshot(handler, subagents_session_id)
+
     session_events_session_id = _session_events_path_session_id(parsed.path)
     if session_events_session_id is not None:
         return _handle_session_sse_stream_for_session(handler, parsed, session_events_session_id)
@@ -17406,6 +17411,32 @@ def _session_events_path_session_id(path: str | None) -> str | None:
         return None
     sid = str(parts[2] or "").strip()
     return sid or None
+
+
+def _session_subagents_path_session_id(path: str | None) -> str | None:
+    parts = str(path or "").strip("/").split("/")
+    if len(parts) != 4 or parts[:2] != ["api", "sessions"] or parts[3] != "subagents":
+        return None
+    sid = str(parts[2] or "").strip()
+    return sid or None
+
+
+def _handle_session_subagents_snapshot(handler, session_id: str):
+    """Return the bounded child-status snapshot for one visible parent."""
+    if not is_safe_session_id(session_id):
+        return j(handler, {"error": "Session not found"}, status=404)
+    try:
+        session = get_session(session_id, metadata_only=True)
+    except KeyError:
+        return j(handler, {"error": "Session not found"}, status=404)
+    if not _session_visible_to_active_profile(getattr(session, "profile", None), handler):
+        return j(handler, {"error": "Session not found"}, status=404)
+    try:
+        payload = read_subagent_snapshot(session_id)
+    except (OSError, ValueError):
+        logger.debug("Failed to read subagent snapshot for %s", session_id, exc_info=True)
+        return j(handler, {"error": "Session not found"}, status=404)
+    return j(handler, payload, extra_headers={"Cache-Control": "no-store"})
 
 
 def _session_events_resume_event_id(handler, parsed) -> str | None:

@@ -52,6 +52,7 @@ from api.compression_anchor import is_context_compression_marker, visible_messag
 from api.compression_recovery import stamp_compression_exhausted_recovery
 from api.metering import meter
 from api.run_journal import RunJournalWriter
+from api.subagents import note_subagent_cursor, upsert_subagent_event
 from api.assistant_phase import assistant_token_payload
 from api.runtime_routing import normalize_runtime_routing_payload, settle_runtime_routing_summary
 from api.todo_state import attach_todo_state, emit_todo_state
@@ -7718,7 +7719,7 @@ def _run_agent_streaming(
 
     def put(event, data):
         # If cancelled, drop all further events except the cancel event itself
-        if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'error'):
+        if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'error', 'subagent.upsert'):
             return
         event_id = None
         if run_journal is not None:
@@ -7732,6 +7733,8 @@ def _run_agent_streaming(
                 event_id = (journaled or {}).get('event_id') if isinstance(journaled, dict) else None
                 if event_id:
                     STREAM_LAST_EVENT_ID[stream_id] = event_id
+                    if event == 'subagent.upsert':
+                        note_subagent_cursor(session_id, event_id)
             except Exception:
                 logger.debug("Failed to append run journal event %s for stream %s", event, stream_id, exc_info=True)
         if event_id and hasattr(q, "note_last_event_id"):
@@ -7744,6 +7747,28 @@ def _run_agent_streaming(
             q.put_nowait(queue_item)
         except Exception:
             logger.debug("Failed to put event to queue")
+
+    def _put_subagent_event(event_type, tool_name=None, preview=None, **kwargs):
+        """Stamp parent authority and emit one safe normalized child upsert."""
+        raw = dict(kwargs or {})
+        if tool_name:
+            raw['tool_name'] = tool_name
+        event_name = str(event_type or '')
+        if event_name in ('subagent.start', 'subagent_start', 'subagent.started'):
+            raw.setdefault('prompt', raw.get('goal') or preview)
+        elif event_name in ('subagent.complete', 'subagent_complete', 'subagent.completed'):
+            state = str(raw.get('status') or '').strip().lower()
+            if state in {'failed', 'failure', 'error', 'timeout', 'timed_out', 'interrupted', 'cancelled', 'canceled', 'stalled'}:
+                raw.setdefault('error', preview)
+        normalized = upsert_subagent_event(
+            event_name,
+            raw,
+            parent_session_id=session_id,
+            parent_run_id=stream_id,
+        )
+        if normalized is not None:
+            put('subagent.upsert', normalized)
+        return normalized is not None
 
     _runtime_event_callback = _build_runtime_routing_event_callback(
         put, _latest_runtime_routing
@@ -8415,6 +8440,19 @@ def _run_agent_streaming(
                 elif len(cb_args) == 1:
                     name = cb_args[0]
                     event_type = 'tool.started'
+
+                # Delegated-child lifecycle is a parent-session status surface,
+                # not an ordinary parent tool card. Normalize it before any
+                # generic reasoning/tool branch and never forward args/preview.
+                _subagent_event_name = str(event_type or '')
+                if _subagent_event_name.startswith('subagent.') or _subagent_event_name.startswith('subagent_'):
+                    _put_subagent_event(
+                        _subagent_event_name,
+                        tool_name=name,
+                        preview=preview,
+                        **cb_kwargs,
+                    )
+                    return
 
                 if event_type in ('reasoning.available', '_thinking'):
                     reason_text = preview if event_type == 'reasoning.available' else name

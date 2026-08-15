@@ -76,6 +76,27 @@ contributor guidance; it does not change runtime behavior or CI gates.
   remains the vocabulary reference while broader client and platform claims stay
   behind the recorded proof gates.
 
+### Compact subagent status surface (version 1)
+
+`GET /api/sessions/{parent_session_id}/subagents` is the authenticated,
+active-profile-scoped snapshot for a parent's bounded delegated-agent status
+surface. It returns `{version, parent_session_id, cursor, children}`. Missing,
+unresolved, invalid, and foreign-profile parent sessions all return 404.
+
+Lifecycle updates use the existing parent stream and run journal as
+`subagent.upsert` events. Clients resume them through the already implemented
+`GET /api/sessions/{parent_session_id}/events` cursor contract; there is no
+second subagent SSE endpoint. WebUI stamps `parent_session_id` and
+`parent_run_id`, normalizes lifecycle aliases, orders rows by first-seen task
+index, and rejects stale updates or non-terminal updates after terminal state.
+
+The compact payload is intentionally allowlisted: prompt/short label,
+lifecycle, model/provider/effort, timestamps, current tool/tool count, terminal
+usage, and bounded terminal error. It never contains tool arguments, file
+lists or contents, child output, reasoning text, or summary text. The snapshot
+is stored beside the parent's run journal and is removed by normal session
+journal deletion.
+
 When a change touches streaming, recovery, replay, compression, context
 reconstruction, cancellation, approval/clarify, session metadata, or run state,
 read the relevant RFC before editing. In the PR description, name the state layer
