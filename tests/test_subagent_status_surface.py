@@ -83,6 +83,39 @@ def test_lifecycle_aliases_and_unknown_future_state_are_honest():
     assert nested and nested["prompt"] == "nested gateway child"
 
 
+def test_agent_shaped_upsert_preserves_authoritative_compact_metadata(tmp_path):
+    record = upsert_subagent_event(
+        "subagent.upsert",
+        {
+            "event": "subagent.upsert",
+            "subagent": {
+                "subagent_id": "sa-rich",
+                "lifecycle": "running",
+                "prompt": "Inspect the integration seam",
+                "model": "claude-opus-5",
+                "provider": "anthropic",
+                "reasoning_effort": "high",
+                "started_at": 10.5,
+                "updated_at": 12.0,
+                "sequence": 7,
+            },
+        },
+        parent_session_id="real-session",
+        parent_run_id="real-run",
+        session_dir=tmp_path,
+        now=99,
+    )
+
+    assert record is not None
+    assert record["parent_session_id"] == "real-session"
+    assert record["parent_run_id"] == "real-run"
+    assert record["provider"] == "anthropic"
+    assert record["reasoning_effort"] == "high"
+    assert record["started_at"] == 10.5
+    assert record["updated_at"] == 12.0
+    assert record["sequence"] == 7
+
+
 def test_snapshot_reducer_preserves_order_and_terminal_monotonicity():
     snapshot = None
     for task_index, child_id in ((1, "second"), (0, "first")):

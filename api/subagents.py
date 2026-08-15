@@ -65,6 +65,8 @@ _EVENT_ALIASES = {
     "subagent_tool": "subagent.tool",
     "subagent.completed": "subagent.complete",
     "subagent_complete": "subagent.complete",
+    "subagent.upsert": "subagent.progress",
+    "subagent_upsert": "subagent.progress",
 }
 
 
@@ -129,6 +131,18 @@ def _raw_lifecycle(event_name: str, payload: dict[str, Any]) -> str:
     return "unknown"
 
 
+def _flatten_subagent_payload(payload: Any) -> dict[str, Any]:
+    """Merge supported envelopes, giving the Agent's safe record precedence."""
+    raw = dict(payload) if isinstance(payload, dict) else {}
+    nested_payload = raw.get("payload")
+    if isinstance(nested_payload, dict):
+        raw.update(nested_payload)
+    nested_subagent = raw.get("subagent")
+    if isinstance(nested_subagent, dict):
+        raw.update(nested_subagent)
+    return raw
+
+
 def normalize_subagent_event(
     event_name: str,
     payload: Any,
@@ -142,10 +156,7 @@ def normalize_subagent_event(
     name = _EVENT_ALIASES.get(str(event_name or "").strip(), str(event_name or "").strip())
     if name not in {"subagent.start", "subagent.progress", "subagent.tool", "subagent.complete"}:
         return None
-    raw = dict(payload) if isinstance(payload, dict) else {}
-    nested = raw.get("payload")
-    if isinstance(nested, dict):
-        raw.update(nested)
+    raw = _flatten_subagent_payload(payload)
     subagent_id = _text(raw.get("subagent_id") or raw.get("child_subagent_id"), 160)
     if not subagent_id:
         return None
@@ -329,10 +340,7 @@ def upsert_subagent_event(
         return None
     with _lock_for(path):
         snapshot = _read_snapshot_unlocked(path, str(parent_session_id))
-        raw = dict(payload) if isinstance(payload, dict) else {}
-        nested = raw.get("payload")
-        if isinstance(nested, dict):
-            raw.update(nested)
+        raw = _flatten_subagent_payload(payload)
         child_id = _text(raw.get("subagent_id") or raw.get("child_subagent_id"), 160)
         previous = next((row for row in snapshot.get("children", []) if isinstance(row, dict) and row.get("subagent_id") == child_id), None)
         previous_same_run = previous if (
