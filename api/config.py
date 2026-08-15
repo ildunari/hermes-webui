@@ -5620,7 +5620,10 @@ def _static_models_catalog_without_live_probes() -> dict:
 
         for provider_id in set(_PROVIDER_MODELS) | set(_PROVIDER_DISPLAY):
             canonical = _canonicalise_provider_id(provider_id)
-            if canonical and _provider_has_key(canonical):
+            if canonical and _provider_has_key(
+                canonical,
+                include_credential_pool=False,
+            ):
                 detected_providers.add(canonical)
 
         # Plugin-only providers (e.g. 9router) are not in the static
@@ -5632,7 +5635,10 @@ def _static_models_catalog_without_live_probes() -> dict:
         # group when the live-rebuild cache is cold.
         try:
             for _plugin_pid in list(_plugin_model_provider_profiles().keys()):
-                if not _plugin_pid or not _provider_has_key(_plugin_pid):
+                if not _plugin_pid or not _provider_has_key(
+                    _plugin_pid,
+                    include_credential_pool=False,
+                ):
                     continue
                 _canonical = _canonicalise_provider_id(_plugin_pid) or _plugin_pid
                 if _canonical:
@@ -8457,6 +8463,54 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
     elif force_refresh:
         stale_disk_groups = _load_stale_models_cache_from_disk()
 
+    # ``prefer_cache`` is a latency contract, not merely a "do not rebuild"
+    # hint.  The display/session hot paths use it specifically so they cannot
+    # convoy behind a live provider probe.  Entering the normal ``with`` below
+    # still blocks on the rebuild-owned RLock before reaching the old
+    # ``prefer_cache`` branch, and followers can then spend up to 60 seconds in
+    # ``_cache_build_cv.wait_for``.  Try the lock once without waiting; when a
+    # rebuild owns it, serve the best durable snapshot immediately.
+    if prefer_cache:
+        got_cache_lock = _available_models_cache_lock.acquire(blocking=False)
+        if not got_cache_lock:
+            fallback = disk_groups or _load_models_cache_from_disk()
+            if fallback is None:
+                fallback = stale_disk_groups or _load_stale_models_cache_from_disk()
+            if fallback is not None:
+                return copy.deepcopy(fallback)
+            return copy.deepcopy(_minimal_static_models_catalog())
+
+        try:
+            # Preserve the normal cache invalidation rules when the lock is
+            # available; only the contended case bypasses publication work.
+            if _cfg_changed:
+                reload_config()
+                _available_models_cache = None
+                _available_models_cache_ts = 0.0
+                _available_models_live_rebuild_ts = 0.0
+                _available_models_cache_source_fingerprint = None
+                _sync_models_cache_provenance()
+                disk_groups = None
+                stale_disk_groups = None
+
+            now = time.monotonic()
+            cached = _get_fresh_memory_models_cache(now)
+            if cached is not None:
+                return cached
+
+            if disk_groups is not None:
+                _available_models_cache = disk_groups
+                _available_models_cache_ts = now
+                _available_models_cache_source_fingerprint = _models_cache_source_fingerprint()
+                _sync_models_cache_provenance()
+                return copy.deepcopy(disk_groups)
+
+            if stale_disk_groups is not None:
+                return copy.deepcopy(stale_disk_groups)
+            return copy.deepcopy(_minimal_static_models_catalog())
+        finally:
+            _available_models_cache_lock.release()
+
     with _available_models_cache_lock:
         # If another thread is already building, wait for its result instead
         # of re-entering the cold path (avoids duplicate 10s zai load_pool calls).
@@ -8555,28 +8609,6 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             _available_models_cache_source_fingerprint = _models_cache_source_fingerprint()
             _sync_models_cache_provenance()
             return copy.deepcopy(disk_groups)
-
-        # ── prefer_cache: NEVER run the live provider rebuild ────────────────
-        # Server-initiated wakeup turns (Option Z) reach here with a cold
-        # cache (the drain thread fires while idle; the catalog warmed by a
-        # human's /api/models has expired or was never built). The live
-        # rebuild does a Copilot token-exchange HTTPS call per the proven
-        # thread-stack; on this WSL/corp network it stalls the wakeup
-        # chat/start indefinitely. A wakeup turn does NOT need the full live
-        # catalog — _resolve_compatible_session_model_state only needs
-        # default_model/active_provider and trusts the persisted session
-        # model. Serve a network-free minimal catalog instead and let a later
-        # human request do the real live rebuild.
-        if prefer_cache:
-            # NOTE (Greptile P1): do NOT touch _cache_build_in_progress here.
-            # This branch never set the flag (only the cold path below does),
-            # and `should_wait` is sampled outside the lock (line ~4964). A
-            # concurrent cold-path caller can flip the flag to True after our
-            # sample but before we acquire the lock; clearing it here would
-            # prematurely release that rebuild's serialization, waking waiters
-            # to an empty cache and triggering a second live rebuild. Just
-            # serve the network-free minimal catalog and leave the flag alone.
-            return copy.deepcopy(_minimal_static_models_catalog())
 
         # Cold path: full rebuild — only one thread reaches here at a time
         with _cache_build_cv:

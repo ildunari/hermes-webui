@@ -255,6 +255,56 @@ def test_prefer_cache_kw_exists_and_skips_live_rebuild(monkeypatch):
     assert "default_model" in result and "groups" in result
 
 
+def test_prefer_cache_returns_immediately_while_live_rebuild_holds_lock(monkeypatch):
+    """Cache-preferred readers must never convoy behind a live rebuild.
+
+    The original regression tests proved only that ``prefer_cache=True`` did
+    not *start* a provider rebuild.  They missed the real session-open failure:
+    another request already owned the cache lock, so this call blocked before
+    reaching its cache-only branch.
+    """
+    import threading
+    import time
+
+    from api import config as cfg
+
+    monkeypatch.setattr(cfg, "_available_models_cache", None, raising=False)
+    monkeypatch.setattr(cfg, "_available_models_cache_ts", 0.0, raising=False)
+    monkeypatch.setattr(
+        cfg,
+        "_available_models_cache_source_fingerprint",
+        None,
+        raising=False,
+    )
+    monkeypatch.setattr(cfg, "_load_models_cache_from_disk", lambda: None)
+    monkeypatch.setattr(cfg, "_load_stale_models_cache_from_disk", lambda: None)
+
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_rebuild_lock():
+        with cfg._available_models_cache_lock:
+            lock_held.set()
+            release_lock.wait(timeout=5)
+
+    holder = threading.Thread(target=_hold_rebuild_lock)
+    holder.start()
+    assert lock_held.wait(timeout=2), "precondition: rebuild lock was not acquired"
+
+    started = time.monotonic()
+    try:
+        result = cfg.get_available_models(prefer_cache=True)
+    finally:
+        release_lock.set()
+        holder.join(timeout=2)
+
+    elapsed = time.monotonic() - started
+    assert not holder.is_alive(), "lock-holder cleanup did not complete"
+    assert elapsed < 0.25, f"prefer-cache reader waited {elapsed:.3f}s on rebuild lock"
+    assert isinstance(result, dict)
+    assert "default_model" in result and "groups" in result
+
+
 # ---------------------------------------------------------------------------
 # Source-grep wiring guards
 # ---------------------------------------------------------------------------

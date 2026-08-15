@@ -1239,7 +1239,11 @@ def _write_env_file(env_path: Path, updates: dict[str, str | None]) -> None:
             pass
 
 
-def _provider_has_key(provider_id: str) -> bool:
+def _provider_has_key(
+    provider_id: str,
+    *,
+    include_credential_pool: bool = True,
+) -> bool:
     """Check whether a provider has a configured API key.
 
     Checks (in order):
@@ -1274,12 +1278,17 @@ def _provider_has_key(provider_id: str) -> bool:
     # Uses the cached _has_explicit_pool_credentials helper which also
     # filters gh-cli / GITHUB_TOKEN ambient entries so copilot doesn't
     # appear just because `gh` is installed.
-    try:
-        from api.config import _has_explicit_pool_credentials
-        if _has_explicit_pool_credentials(provider_id):
-            return True
-    except ImportError:
-        pass
+    # Cache-only catalog fallbacks already inspect auth.json directly and pass
+    # ``include_credential_pool=False``.  Loading a live CredentialPool there
+    # can perform OAuth/token exchange, violating the fallback's network-free
+    # contract and extending a nominal 400 ms rebuild budget by several seconds.
+    if include_credential_pool:
+        try:
+            from api.config import _has_explicit_pool_credentials
+            if _has_explicit_pool_credentials(provider_id):
+                return True
+        except ImportError:
+            pass
 
     cfg = get_config()
     # Check model.api_key — only match if this provider is the active one.
