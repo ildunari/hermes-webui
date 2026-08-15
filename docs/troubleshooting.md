@@ -2,6 +2,27 @@
 
 Concrete diagnostic flows for the most common failure modes when running Hermes WebUI. Each entry has the symptom, the diagnostic commands you should run *before* opening an issue, and the fix that has worked for past reporters.
 
+## Hermex crash and hang reports
+
+Recent Hermex builds use Apple's MetricKit diagnostics instead of email. When
+**Settings → App → Share Crash Diagnostics** is enabled, Hermex queues the
+system-provided JSON locally and uploads it on the next authenticated connection
+or foreground transition.
+
+- `GET /api/client-diagnostics?limit=20` lists bounded metadata without call stacks.
+- `GET /api/client-diagnostics/{report_id}` returns one full MetricKit report.
+- Reports are scoped to the request's active profile and stored under
+  `<HERMES_HOME>/client-diagnostics/hermex/`.
+- The server retains at most 100 reports, 50 MB total, and 30 days. Duplicate
+  report IDs are idempotent.
+- Chat text, credentials, cookies, request headers, and server URLs are not part
+  of the Hermex envelope. The opaque MetricKit payload contains Apple diagnostic
+  call stacks and system/app metadata.
+
+MetricKit normally delivers diagnostics from previous usage sessions on a later
+app launch, so a new report may not appear immediately after the crash. Use the
+report's app build and diagnostic time range to correlate it with server logs.
+
 If your symptom isn't listed and the diagnostics don't narrow it down, file a bug at https://github.com/nesquena/hermes-webui/issues — include the relevant command output after redacting secrets, private paths, full `.env` files, full `auth.json` files, cookies, tokens, and password hashes.
 
 ---

@@ -6298,6 +6298,41 @@ def _handle_client_event_log(handler, body: dict) -> bool:
     return j(handler, {"ok": True, "event": payload.get("event")}) or True
 
 
+def _client_diagnostic_path_report_id(path: str | None) -> str | None:
+    parts = str(path or "").strip("/").split("/")
+    if len(parts) != 3 or parts[:2] != ["api", "client-diagnostics"]:
+        return None
+    report_id = str(parts[2] or "").strip()
+    return report_id or None
+
+
+def _handle_client_diagnostic_upload(handler) -> bool:
+    """Persist one authenticated MetricKit envelope without logging its body."""
+    try:
+        length = _safe_content_length(handler, CLIENT_DIAGNOSTIC_MAX_BODY_BYTES)
+    except OverflowError as exc:
+        try:
+            handler.rfile.read(CLIENT_DIAGNOSTIC_MAX_BODY_BYTES)
+        except Exception:
+            pass
+        return bad(handler, str(exc), status=413)
+    except ValueError as exc:
+        return bad(handler, str(exc), status=400)
+
+    raw = handler.rfile.read(length) if length else b"{}"
+    try:
+        body = json.loads(raw.decode("utf-8"))
+        metadata, created = store_client_diagnostic(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return bad(handler, "Invalid diagnostic JSON", status=400)
+    except ClientDiagnosticError as exc:
+        return bad(handler, str(exc), status=400)
+    except OSError:
+        logger.warning("Failed to persist client diagnostic", exc_info=True)
+        return bad(handler, "Could not persist diagnostic report", status=500)
+    return j(handler, {"ok": True, "created": created, "report": metadata}, status=201 if created else 200)
+
+
 def _starts_token(raw: str, prefix: str) -> bool:
     if not raw.startswith(prefix):
         return False
@@ -9873,6 +9908,13 @@ from api.run_journal import (
     stale_interrupted_event,
 )
 from api.subagents import read_subagent_snapshot
+from api.client_diagnostics import (
+    CLIENT_DIAGNOSTIC_MAX_BODY_BYTES,
+    ClientDiagnosticError,
+    list_client_diagnostics,
+    read_client_diagnostic,
+    store_client_diagnostic,
+)
 from api.todo_state import attach_todo_state
 from api.providers import (
     get_providers,
@@ -12534,6 +12576,25 @@ def handle_get(handler, parsed) -> bool:
     if parsed.path == "/api/logs":
         return _handle_logs(handler, parsed)
 
+    if parsed.path == "/api/client-diagnostics":
+        raw_limit = parse_qs(parsed.query or "").get("limit", ["20"])[0]
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            return bad(handler, "Invalid limit", status=400)
+        return j(
+            handler,
+            {"version": 1, "reports": list_client_diagnostics(limit=limit)},
+            extra_headers={"Cache-Control": "no-store"},
+        )
+
+    diagnostic_report_id = _client_diagnostic_path_report_id(parsed.path)
+    if diagnostic_report_id is not None:
+        report = read_client_diagnostic(diagnostic_report_id)
+        if report is None:
+            return j(handler, {"error": "Diagnostic report not found"}, status=404)
+        return j(handler, report, extra_headers={"Cache-Control": "no-store"})
+
     if parsed.path == "/health":
         return _handle_health(handler, parsed)
 
@@ -14235,6 +14296,11 @@ def handle_post(handler, parsed) -> bool:
         if diag:
             diag.stage("read_client_event_body")
         return _handle_client_event_log(handler, _read_client_event_payload(handler))
+
+    if parsed.path == "/api/client-diagnostics":
+        if diag:
+            diag.stage("read_client_diagnostic_body")
+        return _handle_client_diagnostic_upload(handler)
 
     if diag:
         diag.stage("read_body")
