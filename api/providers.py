@@ -2576,6 +2576,8 @@ def get_providers() -> dict[str, Any]:
 
     # Add OAuth providers even if not in _PROVIDER_DISPLAY
     known_ids.update(_OAUTH_PROVIDERS)
+    from api.config import _resolve_provider_alias
+    known_ids = {_resolve_provider_alias(str(pid)) for pid in known_ids}
 
     for pid in sorted(known_ids):
         display_name = effective_provider_display_name(pid, _PROVIDER_DISPLAY)

@@ -1338,6 +1338,13 @@ def profile_env_for_background_worker(
                 _clear_thread_env()
 
 
+class _CatalogSecretScope(dict):
+    """Stop older single-profile Hermes helpers falling back to process secrets."""
+
+    def get(self, key, default=""):
+        return super().get(key, default)
+
+
 @contextmanager
 def profile_env_for_active_request_readonly(
     purpose: str = "provider/model read",
@@ -1415,11 +1422,6 @@ def profile_env_for_active_request_readonly(
         set_hermes_home_override = None
 
     thread_env = dict(safe_runtime_env)
-    if include_secret_sources and profile and not _is_root_profile(profile):
-        # Single-profile Hermes versions fall back to process env on a scope
-        # miss. Mask absent credentials explicitly for WebUI's named profiles.
-        for key in _profile_secret_env_names(profile_home_path) | _profile_secret_env_names(_DEFAULT_HERMES_HOME):
-            thread_env.setdefault(key, "")
     thread_env["HERMES_HOME"] = str(profile_home_path)
     previous_thread_env = getattr(_thread_ctx, "env", {}).copy()
     previous_block_process_env = bool(
@@ -1437,7 +1439,12 @@ def profile_env_for_active_request_readonly(
         _has_scope = False
         if _secret_scope_mod is not None:
             try:
-                _scope_token = _secret_scope_mod.set_secret_scope(thread_env)
+                secret_env = (
+                    _CatalogSecretScope(thread_env)
+                    if include_secret_sources and profile and not _is_root_profile(profile)
+                    else thread_env
+                )
+                _scope_token = _secret_scope_mod.set_secret_scope(secret_env)
                 _has_scope = True
             except Exception:
                 pass

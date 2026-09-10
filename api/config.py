@@ -6000,7 +6000,7 @@ def _has_explicit_pool_credentials(provider_id: str) -> bool:
     cost more than once per TTL window.
     """
     return bool(_pool_entry_payloads(provider_id))
-_provider_models_invalidated_ts: dict[str, float] = {}  # provider_id -> timestamp of last invalidation
+_provider_models_invalidated_ts: dict[tuple[str, str], float] = {}  # (profile, provider) -> pending refresh
 
 # Disk-backed in-memory cache for get_available_models().
 # Written to disk on every cache population so the cache survives server restarts.
@@ -6611,9 +6611,9 @@ def invalidate_provider_models_cache(provider_id: str):
 
     Also invalidates the full cache so that the next get_available_models()
     call rebuilds all groups cleanly (the rebuilt provider is merged with any
-    other cached groups from the TTL window).  After the next
-    get_available_models() call, _provider_models_invalidated_ts[provider_id]
-    is cleared so the provider's fresh models are used.
+    other cached groups from the TTL window). The next
+    discovery attempt consumes its profile-scoped marker, so subsequent reads
+    use the refreshed Hermes cache even if that attempt encountered an outage.
 
     Args:
         provider_id: canonical provider id (e.g. 'openai', 'anthropic', 'custom:my-key')
@@ -6626,7 +6626,7 @@ def invalidate_provider_models_cache(provider_id: str):
         _available_models_live_rebuild_ts = 0.0
         _available_models_cache_source_fingerprint = None
         _sync_models_cache_provenance()
-        _provider_models_invalidated_ts[provider_id] = time.time()
+        _provider_models_invalidated_ts[(_credential_pool_profile_tag(), _resolve_provider_alias(provider_id))] = time.time()
         # Also evict the credential pool so the next cold path re-loads it.
         # Must evict both the original key and its canonical form (load_pool
         # may be called with either, and both paths cache under their own key),
@@ -6735,6 +6735,8 @@ def _model_discovery_config(provider_id: str, config_data: dict) -> dict:
         return {}
     entries = config_data.get("providers", {})
     if isinstance(entries, dict):
+        if isinstance(entries.get(provider_id), dict):
+            return entries[provider_id]
         for name, entry in entries.items():
             if _resolve_provider_alias(str(name)) == provider_id and isinstance(entry, dict):
                 return entry
@@ -6758,6 +6760,10 @@ def _read_live_provider_model_ids(provider_id: str) -> list[str]:
     configured = _configured_model_ids(provider_cfg.get("models"))
     if not _provider_model_discovery_enabled(provider_cfg):
         return configured
+    with _available_models_cache_lock:
+        force_refresh = _provider_models_invalidated_ts.pop(
+            (_credential_pool_profile_tag(), _resolve_provider_alias(pid)), None
+        ) is not None
     base_url = str(provider_cfg.get("base_url") or provider_cfg.get("api") or "").strip()
     if base_url:
         # A configured endpoint is authoritative for this provider. Never probe
@@ -6775,9 +6781,10 @@ def _read_live_provider_model_ids(provider_id: str) -> list[str]:
             if not key:
                 key = _lookup_custom_api_key_env(pid) or ""
         try:
-            from hermes_cli import models as hermes_models
+            from importlib import import_module
+            hermes_models = import_module("hermes_cli.models")
             fetch = getattr(hermes_models, "cached_fetch_api_models", None)
-            refresh_args = {"force_refresh": pid in _provider_models_invalidated_ts} if fetch else {}
+            refresh_args = {"force_refresh": force_refresh} if fetch else {}
             fetch = fetch or hermes_models.fetch_api_models
             live = fetch(
                 key, base_url, timeout=CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS,
@@ -6789,7 +6796,8 @@ def _read_live_provider_model_ids(provider_id: str) -> list[str]:
         except Exception:
             return configured
     try:
-        from hermes_cli import models as hermes_models
+        from importlib import import_module
+        hermes_models = import_module("hermes_cli.models")
         cached = getattr(hermes_models, "cached_provider_model_ids", None)
     except Exception:
         return configured
@@ -6806,7 +6814,7 @@ def _read_live_provider_model_ids(provider_id: str) -> list[str]:
     for candidate in candidates:
         try:
             live_ids = (
-                cached(candidate, force_refresh=pid in _provider_models_invalidated_ts)
+                cached(candidate, force_refresh=force_refresh)
                 if cached else hermes_models.provider_model_ids(candidate)
             ) or []
         except Exception:

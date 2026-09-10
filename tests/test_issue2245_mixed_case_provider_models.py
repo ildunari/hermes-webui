@@ -37,6 +37,7 @@ def _isolate_models_cache(tmp_path, monkeypatch):
 
 def _stub_hermes_cli(monkeypatch):
     """Stub hermes_cli so no real CLI/agent calls happen."""
+    monkeypatch.setattr(config, "_LIVE_REBUILD_BUDGET_SECONDS", 0)
     fake_models = types.ModuleType("hermes_cli.models")
     fake_models.list_available_providers = lambda: []
     fake_models.provider_model_ids = lambda _pid: []
@@ -55,6 +56,8 @@ def _with_config(cfg_dict: dict):
     """Replace ``config.cfg`` with *cfg_dict* and return a restore callable."""
     old_cfg = dict(config.cfg)
     old_mtime = config._cfg_mtime
+    old_path = config._cfg_path
+    config._cfg_path = config._get_config_path()
     config.cfg.clear()
     config.cfg.update(cfg_dict)
     try:
@@ -66,6 +69,7 @@ def _with_config(cfg_dict: dict):
         config.cfg.clear()
         config.cfg.update(old_cfg)
         config._cfg_mtime = old_mtime
+        config._cfg_path = old_path
         config.invalidate_models_cache()
 
     return restore

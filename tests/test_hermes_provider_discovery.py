@@ -164,3 +164,42 @@ def test_provider_settings_follows_same_discovery_policy(monkeypatch, discover):
     entry = next(p for p in result["providers"] if p["id"] == "anthropic")
     ids = [m["id"] for m in entry["models"]]
     assert ids == (["new-model", "saved-model"] if discover else ["saved-model"])
+
+
+def test_provider_settings_collapses_hermes_aliases(monkeypatch):
+    import api.providers as providers
+    from tests.test_plugin_model_providers import _install_fake_hermes_cli
+    _install_fake_hermes_cli(monkeypatch, authenticated=False)
+    monkeypatch.setattr(providers, "get_config", lambda: {"providers": {"google": {"models": ["saved-model"], "discover_models": False}}})
+    monkeypatch.setattr(providers, "_get_cached_providers", lambda key: None)
+    monkeypatch.setattr(providers, "_store_cached_providers", lambda key, payload: payload)
+    monkeypatch.setattr(providers, "_provider_has_key", lambda pid: False)
+    monkeypatch.setattr(providers, "_read_live_provider_model_ids", lambda pid: [])
+    ids = [p["id"] for p in providers.get_providers()["providers"]]
+    assert ids.count("gemini") == 1
+    assert "google" not in ids
+
+
+def test_canonical_provider_configuration_wins_over_alias():
+    cfg = {"providers": {"google": {"models": ["alias-model"]}, "gemini": {"models": ["canonical-model"], "discover_models": False}}}
+    assert config._model_discovery_config("gemini", cfg) == cfg["providers"]["gemini"]
+
+
+def test_manual_refresh_is_one_shot_and_profile_scoped(monkeypatch):
+    from tests.test_live_models_ttl_cache import _install_provider_model_ids
+    _install_provider_model_ids(monkeypatch, lambda pid: [])
+    calls = []
+    active = ["profile-a"]
+    monkeypatch.setattr(config, "_credential_pool_profile_tag", lambda: active[0])
+    monkeypatch.setattr(config, "get_config", lambda: {})
+    def cached(pid, *, force_refresh):
+        calls.append((active[0], force_refresh))
+        return ["live-model"]
+    monkeypatch.setattr(sys.modules["hermes_cli.models"], "cached_provider_model_ids", cached, raising=False)
+    config.invalidate_provider_models_cache("openai")
+    active[0] = "profile-b"
+    config._read_live_provider_model_ids("openai")
+    active[0] = "profile-a"
+    config._read_live_provider_model_ids("openai")
+    config._read_live_provider_model_ids("openai")
+    assert calls == [("profile-b", False), ("profile-a", True), ("profile-a", False)]

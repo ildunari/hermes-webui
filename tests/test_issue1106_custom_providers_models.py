@@ -15,6 +15,9 @@ def _models_with_cfg(model_cfg=None, custom_providers=None, active_provider=None
 
     Also pins _cfg_mtime to prevent reload_config() from overwriting patches.
     """
+    _reset()
+    old_budget = config._LIVE_REBUILD_BUDGET_SECONDS
+    config._LIVE_REBUILD_BUDGET_SECONDS = 0
     old_cfg = dict(config.cfg)
     old_mtime = config._cfg_mtime
     old_path = getattr(config, "_cfg_path", None)
@@ -35,6 +38,8 @@ def _models_with_cfg(model_cfg=None, custom_providers=None, active_provider=None
         config.cfg.update(old_cfg)
         config._cfg_mtime = old_mtime
         config._cfg_path = old_path
+        config._LIVE_REBUILD_BUDGET_SECONDS = old_budget
+        _reset()
 
 
 def _all_model_ids(result):

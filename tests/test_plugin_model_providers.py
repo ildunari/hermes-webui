@@ -35,6 +35,9 @@ def _install_fake_yandex_plugin(monkeypatch):
 
 
 def _install_fake_hermes_cli(monkeypatch, *, authenticated: bool = True, model_ids: list[str] | None = None):
+    # These tests assert completed discovery, not the cold-path time-budget fallback.
+    monkeypatch.setattr(config, "_LIVE_REBUILD_BUDGET_SECONDS", 0)
+    monkeypatch.setattr(config, "_get_auth_store_path", lambda: config.STATE_DIR / "nonexistent-plugin-test-auth.json")
     fake_pkg = types.ModuleType("hermes_cli")
     fake_pkg.__path__ = []
 
