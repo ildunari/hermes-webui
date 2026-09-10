@@ -552,6 +552,7 @@ def _refresh_config_cache(config_path: Path | None = None) -> None:
     # Remember the old mtime so we can tell whether config actually changed
     # vs. first-ever load (mtime == 0.0, e.g. server start or profile switch).
     _old_cfg_mtime = _cfg_mtime
+    _old_cfg_path = _cfg_path
     _cfg_path = config_path
     _cfg_mtime = 0.0
     try:
@@ -611,7 +612,9 @@ def _refresh_config_cache(config_path: Path | None = None) -> None:
     # first-ever load (when _old_cfg_mtime == 0.0, i.e. server start or
     # profile switch) -- preserving the disk cache so the next restart
     # still hits the fast path without a cold run.
-    if _old_cfg_mtime != 0.0:
+    # A profile switch loads a different file; its disk catalog has its own
+    # fingerprint and must survive first access after a process restart.
+    if _old_cfg_mtime != 0.0 and _old_cfg_path == config_path:
         _delete_models_cache_on_disk()
 
 
@@ -6001,6 +6004,7 @@ def _has_explicit_pool_credentials(provider_id: str) -> bool:
     """
     return bool(_pool_entry_payloads(provider_id))
 _provider_models_invalidated_ts: dict[tuple[str, str], float] = {}  # (profile, provider) -> pending refresh
+_provider_models_refresh_lock = threading.Lock()
 
 # Disk-backed in-memory cache for get_available_models().
 # Written to disk on every cache population so the cache survives server restarts.
@@ -6626,7 +6630,8 @@ def invalidate_provider_models_cache(provider_id: str):
         _available_models_live_rebuild_ts = 0.0
         _available_models_cache_source_fingerprint = None
         _sync_models_cache_provenance()
-        _provider_models_invalidated_ts[(_credential_pool_profile_tag(), _resolve_provider_alias(provider_id))] = time.time()
+        with _provider_models_refresh_lock:
+            _provider_models_invalidated_ts[(_credential_pool_profile_tag(), _resolve_provider_alias(provider_id))] = time.time()
         # Also evict the credential pool so the next cold path re-loads it.
         # Must evict both the original key and its canonical form (load_pool
         # may be called with either, and both paths cache under their own key),
@@ -6760,7 +6765,9 @@ def _read_live_provider_model_ids(provider_id: str) -> list[str]:
     configured = _configured_model_ids(provider_cfg.get("models"))
     if not _provider_model_discovery_enabled(provider_cfg):
         return configured
-    with _available_models_cache_lock:
+    # The caller holds the outer catalog lock while waiting for this worker.
+    # Refresh markers need their own short lock so a warm native lookup can finish.
+    with _provider_models_refresh_lock:
         force_refresh = _provider_models_invalidated_ts.pop(
             (_credential_pool_profile_tag(), _resolve_provider_alias(pid)), None
         ) is not None

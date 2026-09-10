@@ -203,3 +203,37 @@ def test_manual_refresh_is_one_shot_and_profile_scoped(monkeypatch):
     config._read_live_provider_model_ids("openai")
     config._read_live_provider_model_ids("openai")
     assert calls == [("profile-b", False), ("profile-a", True), ("profile-a", False)]
+
+
+def test_loading_another_profile_preserves_its_persisted_catalog(monkeypatch, tmp_path):
+    root = tmp_path / "default.yaml"
+    named = tmp_path / "coding.yaml"
+    root.write_text("model: {provider: openai}\n")
+    named.write_text("model: {provider: anthropic}\n")
+    cache = tmp_path / "models_cache.coding.json"
+    cache.write_text('{"groups": []}')
+    old_cfg = dict(config.cfg)
+    monkeypatch.setattr(config, "_cfg_path", root)
+    monkeypatch.setattr(config, "_cfg_mtime", root.stat().st_mtime)
+    monkeypatch.setattr(config, "_get_models_cache_path", lambda: cache)
+    try:
+        with config._cfg_lock:
+            config._refresh_config_cache(named)
+        assert cache.exists(), "Switching profiles must not delete the destination's valid catalog"
+        with config._cfg_lock:
+            config._refresh_config_cache(named)
+        assert not cache.exists(), "Explicit reload of the same config still invalidates its catalog"
+    finally:
+        config.cfg.clear()
+        config.cfg.update(old_cfg)
+
+
+def test_native_discovery_does_not_wait_for_outer_catalog_rebuild_lock(monkeypatch):
+    from tests.test_live_models_ttl_cache import _install_provider_model_ids
+    _install_provider_model_ids(monkeypatch, lambda pid: ["live-model"])
+    monkeypatch.setattr(config, "get_config", lambda: {})
+    monkeypatch.setattr(config, "_credential_pool_profile_tag", lambda: "profile-a")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with config._available_models_cache_lock:
+            result = pool.submit(config._read_live_provider_model_ids, "openai")
+            assert result.result(timeout=2) == ["live-model"]
