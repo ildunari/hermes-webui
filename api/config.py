@@ -5145,7 +5145,7 @@ _available_models_cache: dict | None = None
 _available_models_cache_ts: float = 0.0
 _available_models_live_rebuild_ts: float = 0.0
 _available_models_cache_source_fingerprint: dict | None = None
-_AVAILABLE_MODELS_CACHE_TTL: float = 86400.0  # 24 hours
+_AVAILABLE_MODELS_CACHE_TTL: float = 3600.0  # Match Hermes catalog freshness (1 hour)
 _SESSION_VISIT_MODELS_FRESHNESS_SECONDS: float = 300.0
 _available_models_cache_lock = threading.RLock()  # must be RLock: cold path refactoring moved slow work inside this lock, requiring re-entry
 _cache_build_cv = threading.Condition(_available_models_cache_lock)  # shares underlying RLock so notify_all() is safe inside with _available_models_cache_lock
@@ -5326,13 +5326,17 @@ def _should_warn_budget(reason: str, cooldown_s: float | None = None) -> bool:
 
 
 def _invoke_models_rebuild(builder):
-    """Indirection seam around the cold catalog rebuild.
+    """Build the catalog with the active Hermes profile's external credentials.
 
-    Production simply calls ``builder()``. Exists so tests can simulate a
-    slow / hanging provider probe without having to reach the closure that
-    actually does the per-provider network calls.
+    The worker has already bound its profile TLS. Keep externally resolved keys
+    in the read-only request scope rather than the legacy process-env mirror.
     """
-    return builder()
+    from api.profiles import profile_env_for_active_request_readonly
+
+    with profile_env_for_active_request_readonly(
+        "models catalog rebuild", include_secret_sources=True
+    ):
+        return builder()
 
 
 def _configured_model_badges_from_static_catalog(
@@ -6042,7 +6046,7 @@ def _current_webui_version() -> str | None:
 # guarantees that even if a future release accidentally reuses the same
 # WebUI version string (or a debug build doesn't have a version), a structural
 # change still invalidates the cache.
-_MODELS_CACHE_SCHEMA_VERSION = 3
+_MODELS_CACHE_SCHEMA_VERSION = 4  # Rebuild snapshots made before Hermes discovery parity
 
 
 _models_cache_path = STATE_DIR / "models_cache.json"
@@ -6129,7 +6133,7 @@ def _models_cache_catalog_fingerprint() -> dict:
     It also depends on the provider/model catalog baked into this module and on
     small local catalogs such as Codex's models_cache.json. Keep this cheap and
     deterministic so a server restart after catalog changes does not keep
-    serving an otherwise-valid persisted models_cache.json until the 24h TTL
+    serving an otherwise-valid persisted models_cache.json until the catalog TTL
     expires (#2443).
     """
     catalog_payload = {
@@ -6322,7 +6326,7 @@ def _is_loadable_disk_cache(cache: object) -> bool:
          schema version unconditionally invalidates older cache files.
       2. ``_webui_version`` matches the current runtime version. Forces a
          rebuild after every release so users see picker-shape fixes
-         immediately, instead of waiting up to 24 hours for the TTL to expire.
+         immediately, instead of waiting for the TTL to expire.
          If the runtime version cannot be resolved (early-init edge case),
          skip this check rather than wedge the boot.
 
@@ -6607,7 +6611,7 @@ def invalidate_provider_models_cache(provider_id: str):
 
     Also invalidates the full cache so that the next get_available_models()
     call rebuilds all groups cleanly (the rebuilt provider is merged with any
-    other cached groups from the 24h TTL window).  After the next
+    other cached groups from the TTL window).  After the next
     get_available_models() call, _provider_models_invalidated_ts[provider_id]
     is cleared so the provider's fresh models are used.
 
@@ -6714,6 +6718,29 @@ def _get_label_for_model(model_id: str, existing_groups: list) -> str:
     )
 
 
+def _provider_model_discovery_enabled(provider_cfg: dict) -> bool:
+    """Honor Hermes' discover_models switch (enabled unless explicitly disabled)."""
+    value = provider_cfg.get("discover_models", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "no", "0"}
+    return bool(value)
+
+
+def _model_discovery_config(provider_id: str, config_data: dict) -> dict:
+    """Resolve exactly the requested provider's discovery policy and endpoint."""
+    if provider_id.startswith("custom:"):
+        entries = config_data.get("custom_providers", [])
+        if isinstance(entries, list):
+            return _unique_custom_provider_entry(entries, _custom_provider_slug_key(provider_id)) or {}
+        return {}
+    entries = config_data.get("providers", {})
+    if isinstance(entries, dict):
+        for name, entry in entries.items():
+            if _resolve_provider_alias(str(name)) == provider_id and isinstance(entry, dict):
+                return entry
+    return {}
+
+
 def _read_live_provider_model_ids(provider_id: str) -> list[str]:
     """Return live model IDs from Hermes CLI for a provider, or [] on failure.
 
@@ -6727,10 +6754,45 @@ def _read_live_provider_model_ids(provider_id: str) -> list[str]:
     pid = str(provider_id or "").strip()
     if not pid:
         return []
+    provider_cfg = _model_discovery_config(_resolve_provider_alias(pid), get_config())
+    configured = _configured_model_ids(provider_cfg.get("models"))
+    if not _provider_model_discovery_enabled(provider_cfg):
+        return configured
+    base_url = str(provider_cfg.get("base_url") or provider_cfg.get("api") or "").strip()
+    if base_url:
+        # A configured endpoint is authoritative for this provider. Never probe
+        # another provider's endpoint or borrow the active model's credentials.
+        key = str(_expand_env_vars(provider_cfg.get("api_key") or "")).strip()
+        key_env = str(provider_cfg.get("key_env") or provider_cfg.get("api_key_env") or "").strip()
+        if not key and key_env:
+            key = _thread_local_env_value(key_env).strip()
+        if not key:
+            try:
+                from hermes_cli.auth import resolve_api_key_provider_credentials
+                key = str(resolve_api_key_provider_credentials(pid).get("api_key") or "")
+            except Exception:
+                pass
+            if not key:
+                key = _lookup_custom_api_key_env(pid) or ""
+        try:
+            from hermes_cli import models as hermes_models
+            fetch = getattr(hermes_models, "cached_fetch_api_models", None)
+            refresh_args = {"force_refresh": pid in _provider_models_invalidated_ts} if fetch else {}
+            fetch = fetch or hermes_models.fetch_api_models
+            live = fetch(
+                key, base_url, timeout=CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS,
+                api_mode=provider_cfg.get("api_mode"),
+                headers=_expand_env_vars(provider_cfg.get("extra_headers") or {}),
+                **refresh_args,
+            ) or []
+            return list(dict.fromkeys([*live, *configured]))
+        except Exception:
+            return configured
     try:
-        from hermes_cli.models import provider_model_ids as _provider_model_ids
+        from hermes_cli import models as hermes_models
+        cached = getattr(hermes_models, "cached_provider_model_ids", None)
     except Exception:
-        return []
+        return configured
 
     candidates = [pid]
     try:
@@ -6743,7 +6805,10 @@ def _read_live_provider_model_ids(provider_id: str) -> list[str]:
     seen: set[str] = set()
     for candidate in candidates:
         try:
-            live_ids = _provider_model_ids(candidate) or []
+            live_ids = (
+                cached(candidate, force_refresh=pid in _provider_models_invalidated_ts)
+                if cached else hermes_models.provider_model_ids(candidate)
+            ) or []
         except Exception:
             logger.debug("Failed to load %s models from hermes_cli", candidate)
             continue
@@ -6754,8 +6819,8 @@ def _read_live_provider_model_ids(provider_id: str) -> list[str]:
                 seen.add(mid_s)
                 result.append(mid_s)
         if result:
-            return result
-    return []
+            return list(dict.fromkeys([*result, *configured]))
+    return configured
 
 
 def _models_from_live_provider_ids(provider_id: str, live_ids: list[str]) -> list[dict]:
@@ -7615,22 +7680,13 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         pass
 
                 if _slug and _cp_base_url:
-                    # Check if user has configured models in config.yaml —
-                    # configured models take priority over live /v1/models
-                    # discovery (same as hermes-agent model_switch.py Section 4
-                    # patch). Without this check, ZenMux and similar aggregator
-                    # gateways would show hundreds of online models instead of
-                    # the user's curated list.
-                    _cp_configured_models = _cp.get("models")
-                    _cp_has_configured_models = (
-                        isinstance(_cp_configured_models, (dict, list))
-                        and len(_cp_configured_models) > 0
-                    )
+                    # Explicit opt-outs retain configured models; otherwise
+                    # saved entries must not suppress native endpoint discovery.
                     _live_models = auto_detected_models_by_provider.get(_slug)
                     _live_error = None
-                    if _cp_has_configured_models:
-                        # Skip the live /v1/models probe when an allowlist
-                        # exists — the curated list wins and probe failures
+                    if not _provider_model_discovery_enabled(_cp):
+                        # An explicit discovery opt-out makes the saved list
+                        # authoritative, so probe failures
                         # should not surface as a user-facing diagnostic in
                         # that case. Still respect any pre-warm result that
                         # ``auto_detected_models_by_provider`` already
@@ -8131,7 +8187,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     provider_cfg = _get_provider_cfg(_raw_key)
                     raw_models = []
 
-                    # User-configured model allowlists are explicit local
+                    # With discovery disabled, configured model allowlists are
                     # source-of-truth for custom/plugin providers, AND for most
                     # built-in Hermes providers (e.g. providers.anthropic.models
                     # is a real picker allowlist — see #644). Copilot is the
@@ -8146,6 +8202,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         not _uses_models_as_settings_map
                         and isinstance(provider_cfg, dict)
                         and "models" in provider_cfg
+                        and not _provider_model_discovery_enabled(provider_cfg)
                     ):
                         raw_models = _configured_model_options(provider_cfg["models"])
 
@@ -8164,6 +8221,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                                 _read_live_provider_model_ids(pid),
                             )
 
+                    if not raw_models and isinstance(provider_cfg, dict):
+                        raw_models = _configured_model_options(provider_cfg.get("models"))
                     if not raw_models:
                         raw_models = copy.deepcopy(_PROVIDER_MODELS.get(pid, []))
 

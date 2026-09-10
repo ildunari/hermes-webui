@@ -39,6 +39,7 @@ _CLONE_CONFIG_FILES = ['config.yaml', '.env', 'SOUL.md']
 # init_profile_state() rewrites it. The opt-in flag is also an operator-level
 # startup control: a pinned profile's .env may be loaded into live os.environ
 # later, but must not be able to change whether the process is isolated.
+_INITIAL_PROCESS_ENV = dict(os.environ)
 _INITIAL_HERMES_HOME = os.getenv('HERMES_HOME', '').strip()
 _INITIAL_ISOLATED_PROFILE_OPT_IN = os.getenv('HERMES_WEBUI_ISOLATED_PROFILE', '').strip().lower()
 _ISOLATED_SYMLINK_WARNING_EMITTED = False
@@ -1341,6 +1342,8 @@ def profile_env_for_background_worker(
 def profile_env_for_active_request_readonly(
     purpose: str = "provider/model read",
     logger_override: Optional[logging.Logger] = None,
+    *,
+    include_secret_sources: bool = False,
 ):
     """Apply the active per-request profile's env to thread-local state only (#3957).
 
@@ -1356,17 +1359,40 @@ def profile_env_for_active_request_readonly(
     agent-side auth-store reads stay on the active profile without mutating
     process-global ``os.environ``.
 
-    No-ops for the default/root profile, which is the common single-profile
-    deployment case.
+    Catalog reads can opt into Hermes' external-secret resolver. Its per-home
+    mapping stays in this request's context, never in process env or WebUI state.
+    Root profiles also need that scope when external sources are requested.
     """
     profile = (get_active_profile_name() or "").strip()
-    if not profile or _is_root_profile(profile):
+    if (not profile or _is_root_profile(profile)) and not include_secret_sources:
         yield
         return
     try:
         from api.config import _clear_thread_env, _set_thread_env, _thread_ctx
-        profile_home_path = Path(get_hermes_home_for_profile(profile))
+        profile_home_path = Path(get_hermes_home_for_profile(profile or "default"))
         runtime_env = get_profile_runtime_env(profile_home_path)
+        if include_secret_sources:
+            if not profile or _is_root_profile(profile):
+                # Preserve launcher-supplied root credentials, without reading
+                # process env that another profile may have temporarily mirrored.
+                runtime_env = {**_INITIAL_PROCESS_ENV, **runtime_env}
+            try:
+                from hermes_cli.env_loader import hydrate_profile_secret_sources
+            except ImportError:
+                pass  # Older Agent versions still use their .env / credential pool.
+            else:
+                try:
+                    external_env = hydrate_profile_secret_sources(profile_home_path)
+                    # Hermes owns source precedence and per-home caching. Only
+                    # declared external values are returned; no bootstrap tokens.
+                    runtime_env.update({
+                        key: value for key, value in external_env.items()
+                        if key not in _PROTECTED_ENV_KEYS
+                    })
+                except Exception:
+                    # Provider outages must not disclose resolver exceptions,
+                    # which can contain secret references or credential values.
+                    (logger_override or logger).debug("External profile credentials unavailable")
         safe_runtime_env = filter_runtime_env_for_gateway_parity(runtime_env)
     except Exception:
         log = logger_override or logger
@@ -1389,6 +1415,11 @@ def profile_env_for_active_request_readonly(
         set_hermes_home_override = None
 
     thread_env = dict(safe_runtime_env)
+    if include_secret_sources and profile and not _is_root_profile(profile):
+        # Single-profile Hermes versions fall back to process env on a scope
+        # miss. Mask absent credentials explicitly for WebUI's named profiles.
+        for key in _profile_secret_env_names(profile_home_path) | _profile_secret_env_names(_DEFAULT_HERMES_HOME):
+            thread_env.setdefault(key, "")
     thread_env["HERMES_HOME"] = str(profile_home_path)
     previous_thread_env = getattr(_thread_ctx, "env", {}).copy()
     previous_block_process_env = bool(

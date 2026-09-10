@@ -364,9 +364,8 @@ def test_providers_and_models_routes_wrap_in_profile_env():
     reintroduce the bug, so pin it at the source level.
       - /api/providers and /api/provider/quota wrap the synchronous read in
         profile_env_for_active_request_readonly.
-      - /api/models/live stays on the mirrored profile_env_for_active_request
-        path because provider_model_ids() still delegates into agent helpers
-        that read process env / HERMES_HOME directly.
+      - /api/models/live uses the read-only scope with Hermes external secrets
+        and a context-local Hermes home for native discovery.
       - /api/models relies on get_available_models() using the mirrored request
         scope for the budget<=0 sync rebuild plus profile_scope_for_detached_worker
         for the detached rebuild worker (the request-thread wrapper cannot reach
@@ -375,7 +374,7 @@ def test_providers_and_models_routes_wrap_in_profile_env():
     routes_src = Path(profiles.__file__).resolve().parent.joinpath("routes.py").read_text(
         encoding="utf-8"
     )
-    assert 'with profile_env_for_active_request("/api/models/live"' in routes_src
+    assert '"/api/models/live", logger_override=logger, include_secret_sources=True' in routes_src
     assert "profile_env_for_active_request_readonly" in routes_src
     config_src = Path(config.__file__).resolve().read_text(encoding="utf-8")
     assert "profile_env_for_active_request as _prof_env_request" in config_src

@@ -336,6 +336,22 @@ If discovery finds everything, nothing else is required.
 
 ---
 
+### Provider and model discovery
+
+The model picker and Settings → Providers read the active Hermes profile's
+`config.yaml`, credentials and registered model-provider plugins. Catalog reads
+also use Hermes' external secret sources when supported by the installed Agent;
+resolved values remain in the request's credential scope and are not copied into
+WebUI settings or the shared process environment.
+
+`discover_models` follows Hermes semantics: discovery is enabled by default.
+Configured `models` entries remain available alongside discovered models and as
+an offline fallback. Set `discover_models: false` on a provider (including entries
+in `custom_providers`) to use only its saved list. Discovery uses that provider's
+configured endpoint and credentials; it does not borrow the active model's key.
+The grouped catalog refreshes in the background after one hour; the provider
+refresh control invalidates its cached catalog immediately.
+
 ### Overrides (only needed if auto-detection misses)
 
 ```bash

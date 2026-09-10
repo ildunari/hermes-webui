@@ -13269,8 +13269,10 @@ def handle_get(handler, parsed) -> bool:
                 diag.finish()
 
     if parsed.path == "/api/models/live":
-        from api.profiles import profile_env_for_active_request
-        with profile_env_for_active_request("/api/models/live", logger_override=logger):
+        from api.profiles import profile_env_for_active_request_readonly
+        with profile_env_for_active_request_readonly(
+            "/api/models/live", logger_override=logger, include_secret_sources=True
+        ):
             return _handle_live_models(handler, parsed)
 
     # ── Auxiliary models (GET/POST) ──
@@ -13299,9 +13301,11 @@ def handle_get(handler, parsed) -> bool:
         # resolve against that profile's credentials, not the process-default
         # profile's (#3957). Without this, get_auth_status() probes on a
         # non-default profile resolve the wrong/empty creds and can stall past
-        # the 30s frontend timeout. No-op for the default profile.
+        # the 30s frontend timeout. External credentials are scoped for root too.
         from api.profiles import profile_env_for_active_request_readonly
-        with profile_env_for_active_request_readonly("/api/providers", logger_override=logger):
+        with profile_env_for_active_request_readonly(
+            "/api/providers", logger_override=logger, include_secret_sources=True
+        ):
             return j(handler, get_providers())
 
     # ── Plugins/hooks visibility (read-only, no callback/source internals) ──
@@ -15545,6 +15549,9 @@ def handle_post(handler, parsed) -> bool:
             return bad(handler, "provider is required")
         from api.config import invalidate_provider_models_cache
         invalidate_provider_models_cache(provider_id)
+        _clear_live_models_cache()
+        from api.providers import invalidate_providers_cache
+        invalidate_providers_cache()
         return j(handler, {"ok": True, "provider": provider_id})
 
     if parsed.path == "/api/reasoning":
@@ -21426,6 +21433,15 @@ def _handle_live_models(handler, parsed):
             _set_cached_live_models(cache_key, payload)
             return j(handler, payload)
 
+        from api.config import (
+            _configured_model_options, _model_discovery_config,
+            _provider_model_discovery_enabled,
+        )
+        provider_cfg = _model_discovery_config(provider, cfg)
+        if not _provider_model_discovery_enabled(provider_cfg):
+            models = _configured_model_options(provider_cfg.get("models"))
+            return _finish({"provider": provider, "models": models, "count": len(models)})
+
         # Delegate to the agent's live-fetch + fallback resolver.
         # provider_model_ids() tries live endpoints first and falls back to
         # the static _PROVIDER_MODELS list — it never raises.
@@ -21437,8 +21453,8 @@ def _handle_live_models(handler, parsed):
             _agent_dir = _os.path.normpath(_agent_dir)
             if _agent_dir not in _sys.path:
                 _sys.path.insert(0, _agent_dir)
-            from hermes_cli.models import provider_model_ids as _pmi
-            ids = _pmi(provider)
+            from api.config import _read_live_provider_model_ids
+            ids = _read_live_provider_model_ids(provider)
         except Exception as _import_err:
             logger.debug("provider_model_ids import failed for %s: %s", provider, _import_err)
             ids = []

@@ -2690,6 +2690,9 @@ def get_providers() -> dict[str, Any]:
         if pid == "openai" and not has_key and _provider_has_shadowed_codex_oauth_value(pid):
             continue
 
+        from api.config import _model_discovery_config, _provider_model_discovery_enabled
+        provider_cfg = _model_discovery_config(pid, cfg)
+        discover = _provider_model_discovery_enabled(provider_cfg)
         models = list(_PROVIDER_MODELS.get(pid, []))
         models_total = len(models)
         # OpenAI Codex account catalogs drift independently from WebUI releases.
@@ -2701,7 +2704,7 @@ def get_providers() -> dict[str, Any]:
         # exactly. Static entries remain the offline fallback when live
         # discovery and the local Codex cache are both unavailable. (#1807
         # follow-up to v0.51.19 #1812.)
-        if pid == "openai-codex":
+        if discover and pid == "openai-codex":
             live_ids = _read_live_provider_model_ids("openai-codex")
             live_id_set = set(live_ids)
             for mid in _read_visible_codex_cache_model_ids():
@@ -2712,7 +2715,7 @@ def get_providers() -> dict[str, Any]:
             if live_models:
                 models = live_models
                 models_total = len(models)
-        if pid == "xai-oauth":
+        if discover and pid == "xai-oauth":
             live_models = _models_from_live_provider_ids(
                 pid,
                 _read_live_provider_model_ids("xai-oauth"),
@@ -2732,7 +2735,7 @@ def get_providers() -> dict[str, Any]:
         # "396 models · OAuth" by static/panels.js — so the user knows the
         # complete catalog is reachable (via /model autocomplete or a future
         # "show all" disclosure if added).
-        if pid == "nous":
+        if discover and pid == "nous":
             try:
                 from hermes_cli.models import provider_model_ids as _provider_model_ids
 
@@ -2751,7 +2754,7 @@ def get_providers() -> dict[str, Any]:
                 logger.debug("Failed to load Nous Portal models from hermes_cli")
         # LM Studio: fetch live locally-loaded models so the providers card
         # matches what's actually available on the user's server (#WebUI).
-        if pid == "lmstudio":
+        if discover and pid == "lmstudio":
             try:
                 from hermes_cli.models import provider_model_ids as _pmi
 
@@ -2761,7 +2764,7 @@ def get_providers() -> dict[str, Any]:
                     models_total = len(models)
             except Exception:
                 logger.debug("Failed to load LM Studio models from hermes_cli")
-        if is_plugin_model_provider(pid):
+        if discover and has_key and pid not in {"nous", "openai-codex", "xai-oauth", "lmstudio"}:
             try:
                 live_models = _models_from_live_provider_ids(
                     pid,
@@ -2776,22 +2779,18 @@ def get_providers() -> dict[str, Any]:
                     pid,
                     exc_info=True,
                 )
-        # Also include models from config.yaml providers section
-        if isinstance(providers_cfg, dict):
-            provider_cfg = providers_cfg.get(pid, {})
-            if isinstance(provider_cfg, dict) and "models" in provider_cfg:
-                cfg_models = provider_cfg["models"]
-                if isinstance(cfg_models, dict):
-                    models = models + [{"id": k, "label": k} for k in cfg_models.keys()]
-                elif isinstance(cfg_models, list):
-                    models = models + [{"id": k, "label": k} for k in cfg_models]
-                # Recompute models_total when config.yaml contributes additional
-                # entries on top of the live/static catalog. For non-Nous
-                # providers models_total still equals len(models); for Nous
-                # we keep the live count (which already includes any models
-                # surfaced in the curated featured slice).
-                if pid != "nous":
-                    models_total = len(models)
+        # Use the same discovery policy and saved entries as the model picker.
+        from api.config import (
+            _configured_model_options,
+        )
+        saved_models = _configured_model_options(provider_cfg.get("models"))
+        if not _provider_model_discovery_enabled(provider_cfg):
+            models = saved_models
+            models_total = len(models)
+        elif pid != "copilot":  # Copilot's models mapping contains settings.
+            seen_ids = {m["id"] for m in models}
+            models += [m for m in saved_models if m["id"] not in seen_ids]
+            models_total = max(models_total, len(models)) if pid == "nous" else len(models)
 
         is_self_hosted = pid in _SELF_HOSTED_PROVIDER_IDS
         try:
